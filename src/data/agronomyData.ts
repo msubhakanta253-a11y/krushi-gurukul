@@ -83,8 +83,8 @@ export const INITIAL_QA_MESSAGES: QAMessage[] = [
   {
     id: 'msg-pinned-1',
     author: 'Agronomy Guide',
-    timestamp: 'TIP',
-    body: 'Click any plant or soil sensor inside the 3D farm to inspect live moisture, leaf health, and sweetness, or ask a question below.',
+    timestamp: 'LIVE',
+    body: 'Click any 3D plant or sensor probe for instant readings, or pick a live check below.',
     pinned: true,
     isAdvisor: true,
   },
@@ -92,8 +92,8 @@ export const INITIAL_QA_MESSAGES: QAMessage[] = [
 
 export const QUICK_SCIENTIFIC_PROMPTS = [
   'Check selected plant',
-  'How are shade and air?',
-  'What nutrients are needed?',
+  'Adjust shade & air?',
+  'Check nutrient EC',
   'Why is water draining?',
 ];
 
@@ -244,6 +244,7 @@ export function getScientificDiagnosis(
   selectedPlant?: PlantTelemetry | null,
 ): string {
   const q = question.toLowerCase();
+  const isNft = params.modelId === 'hydroponic-nft';
   const profile = SOIL_PROFILES[params.soilType];
   const calendar = CULTIVATION_PLANS[params.modelId];
   const activeStage =
@@ -265,6 +266,42 @@ export function getScientificDiagnosis(
         : `Root EC (${physics.ecDsM} dS/m) is on target (${activeStage.targetEc}).`;
 
   if (
+    q.includes('oxygen') ||
+    q.includes('hypox') ||
+    q.includes('o2') ||
+    q.includes('aerat') ||
+    q.includes('suffocat')
+  ) {
+    const o2Advice =
+      physics.rootOxygenPct < 55
+        ? 'Air-filled pore space is choked by excess water—pause irrigation until pore O₂ climbs above 60%.'
+        : 'Soil aeration is healthy for active root respiration and nutrient uptake.';
+    return `Root-zone oxygen is ${physics.rootOxygenPct}% (${isNft ? 'dissolved NFT oxygenation' : `${profile.name} air-filled porosity`}). ${o2Advice}${probeNote}`;
+  }
+
+  if (
+    q.includes('ph') ||
+    q.includes('acid') ||
+    q.includes('alkal') ||
+    q.includes('calcium') ||
+    q.includes('ca ') ||
+    q.includes('rot') ||
+    q.includes('tipburn')
+  ) {
+    const caNote =
+      physics.calciumStatus === 'Low Ca Flow'
+        ? 'Transpiration stream is too weak for Ca mass flow—raise VPD/airflow slightly to prevent tipburn or blossom-end rot.'
+        : physics.calciumStatus === 'High Salt'
+          ? 'High EC salinity is blocking root Calcium uptake—flush gently with lower-EC water.'
+          : 'Transpiration-driven Calcium mass flow to shoots and fruits is optimal.';
+    return `Root-zone pH is ${physics.rootPh} (stage target ${activeStage.targetPh}), Calcium flow is ${physics.calciumStatus}, and salinity is ${physics.ecDsM} dS/m. ${caNote}${plantNote}${probeNote}`;
+  }
+
+  if (q.includes('photo') || q.includes('assimil') || q.includes('sugar') || q.includes('co2')) {
+    return `Net canopy photosynthesis is ${physics.photosynthesisUmol} µmol CO₂/m²s under ${physics.climate.parUmol} µmol PAR light, ${physics.climate.co2Ppm} ppm CO₂, LAI ${physics.lai}, and root O₂ ${physics.rootOxygenPct}%. Accumulated harvest projection stands at ${physics.biomassKgSqM} kg/m²${plantNote}.`;
+  }
+
+  if (
     q.includes('plant') ||
     q.includes('stomata') ||
     q.includes('leaf') ||
@@ -280,12 +317,33 @@ export function getScientificDiagnosis(
           : selectedPlant.slotIndex <= 2
             ? 'near the rear exhaust fans (higher airflow & slightly higher VPD)'
             : 'in the central canopy bay';
-      return `${selectedPlant.cropName} (Bed ${selectedPlant.bedIndex}, Slot ${selectedPlant.slotIndex} — ${zonePos}) is at ${selectedPlant.stageLabel} (${selectedPlant.growthPct}%, ${selectedPlant.heightCm} cm tall). Leaf pore opening (stomatal conductance) is ${selectedPlant.stomatalConductanceMmol} mmol/m²s with ${selectedPlant.leafTranspirationGhr} g/h water uptake, ${selectedPlant.qualityMetricLabel} ${selectedPlant.qualityMetricValue}, and ${selectedPlant.turgorStatus} leaves under ${physics.climate.vpdKpa} kPa air dryness.${probeNote}`;
+      return `${selectedPlant.cropName} (Bed ${selectedPlant.bedIndex}, Slot ${selectedPlant.slotIndex} — ${zonePos}) is at ${selectedPlant.stageLabel} (${selectedPlant.growthPct}%, ${selectedPlant.heightCm} cm tall). Leaf pore opening is ${selectedPlant.stomatalConductanceMmol} mmol/m²s, photosynthesis ${physics.photosynthesisUmol} µmol/m²s, water uptake ${selectedPlant.leafTranspirationGhr} g/h, ${selectedPlant.qualityMetricLabel} ${selectedPlant.qualityMetricValue}, Ca flow ${physics.calciumStatus}, and ${selectedPlant.turgorStatus} leaves under ${physics.climate.vpdKpa} kPa VPD.${probeNote}`;
     }
     if (selectedSensor) {
-      return `${selectedSensor.label} (${selectedSensor.zone}) reads ${selectedSensor.moisturePct}% moisture, ${selectedSensor.matricKpa} kPa suction, salinity ${selectedSensor.ecDsM} dS/m, and ${selectedSensor.tempC}°C. Click any plant in the 3D beds to check its leaf health and sweetness.`;
+      return `${selectedSensor.label} (${selectedSensor.zone}) reads ${selectedSensor.moisturePct}% moisture, ${selectedSensor.matricKpa} kPa suction, salinity ${selectedSensor.ecDsM} dS/m, pH ${physics.rootPh}, root O₂ ${physics.rootOxygenPct}%, and ${selectedSensor.tempC}°C. Click any plant in the 3D beds to check its leaf health and sweetness.`;
     }
-    return `Canopy is at ${activeStage.name} (Day ${Math.round(physics.daysAfterTransplant)}, leaf index ${physics.lai}, crop water factor ${physics.activeKc}). Click any plant or probe in the 3D farm for individual readings.`;
+    return `Canopy is at ${activeStage.name} (Day ${Math.round(physics.daysAfterTransplant)}, LAI ${physics.lai}, photosynthesis ${physics.photosynthesisUmol} µmol/m²s, root O₂ ${physics.rootOxygenPct}%, Ca ${physics.calciumStatus}). Click any plant or probe in the 3D farm for individual readings.`;
+  }
+
+  if (
+    q.includes('dli') ||
+    q.includes('light integral') ||
+    q.includes('gdd') ||
+    q.includes('degree')
+  ) {
+    return `Daily Light Integral is ${physics.climate.dliMolSqM} mol/m²/d (live PAR ${physics.climate.parUmol} µmol, LEDs ${physics.climate.growLightActive ? 'ON' : 'OFF'}) and accumulated thermal time stands at ${physics.gddAccum} GDD (°C·d), pacing crop maturity cleanly alongside LAI ${physics.lai}${plantNote}.`;
+  }
+
+  if (
+    q.includes('blanket') ||
+    q.includes('thermal') ||
+    q.includes('curtain') ||
+    q.includes('haf') ||
+    q.includes('stir') ||
+    q.includes('gradient') ||
+    q.includes('pad')
+  ) {
+    return `Pad-to-fan axial microclimate spans ${physics.climate.padSideTempC}°C (cooling pad) to ${physics.climate.fanSideTempC}°C (exhaust end); HAF stirring fans are ${physics.climate.hafActive ? 'ON (homogenizing air)' : 'OFF'}. Night Aluminet thermal blanket is ${physics.climate.thermalBlanketActive ? 'CLOSED (trapping longwave warmth & lowering roof condensation)' : 'RETRACTED'}${plantNote}${probeNote}.`;
   }
 
   if (
@@ -298,9 +356,26 @@ export function getScientificDiagnosis(
     q.includes('vent') ||
     q.includes('sun') ||
     q.includes('light') ||
-    q.includes('atmo')
+    q.includes('atmo') ||
+    q.includes('weather') ||
+    q.includes('wind') ||
+    q.includes('cloud') ||
+    q.includes('setpoint')
   ) {
-    return `Air dryness (VPD) is ${physics.climate.vpdKpa} kPa (${vpdDiag.label} · Inside ${physics.climate.tempC}°C vs Outside ${physics.climate.outsideTempC}°C, ${physics.climate.rhPct}% humidity, Dew Point ${physics.climate.dewPointC}°C, ${physics.climate.parUmol} µmol light). Ideal VPD is 0.7–1.2 kPa: the shade net lowers heat, fans and cooling pads cool incoming air, and LED bars (${physics.climate.growLightActive ? 'ON' : 'OFF'}) help on dark hours${plantNote}${probeNote}.`;
+    const co2Note = physics.climate.co2DosingActive
+      ? physics.climate.ventOpen || physics.climate.fansActive
+        ? `CO₂ dosing is active while vents/fans are open (${physics.climate.co2Ppm} ppm — gas purging).`
+        : `CO₂ enrichment active (${physics.climate.co2Ppm} ppm sealed canopy).`
+      : `CO₂ ${physics.climate.co2Ppm} ppm.`;
+    return `Weather is ${params.weatherId} (${physics.climate.cloudCoverPct}% cloud, ${physics.climate.windMs} m/s wind${physics.climate.rainMmHr > 0 ? `, ${physics.climate.rainMmHr} mm/h rain` : ''}). Inside ${physics.climate.tempC}°C vs Outside ${physics.climate.outsideTempC}°C, ${physics.climate.rhPct}% RH, VPD ${physics.climate.vpdKpa} kPa (${vpdDiag.label}), DLI ${physics.climate.dliMolSqM} mol/m²d, condensation ${physics.climate.condensationGhr} g/h. ${co2Note}${plantNote}${probeNote}`;
+  }
+
+  if (q.includes('flush') || q.includes('salt') || q.includes('fertig') || q.includes('dosing')) {
+    return `Fertigation is set to ${params.fertigationMode.toUpperCase()} (target ${physics.activeTargetEc} dS/m) while horizons read Top ${physics.topsoilEc} / Root ${physics.loamEc} / Sub ${physics.subsoilEc} dS/m. ${params.fertigationMode === 'flush' ? 'Pure-water flush (0.35 dS/m) is actively diluting excess topsoil and root-zone salts downward.' : `Switch to Flush to leach salts or raise Feed EC during ripening for higher Brix.`}${probeNote}`;
+  }
+
+  if (q.includes('curve') || q.includes('pf') || q.includes('retention') || q.includes('tension')) {
+    return `${profile.name} holds water along its van Genuchten pF curve between ${profile.pwpPct}% wilting and ${profile.fcPct}% Field Capacity (saturation ${profile.satPct}%). Live root zone sits at ${physics.loamVwc}% VWC and ${physics.matricKpa} kPa suction; Auto triggers at ${physics.autoTriggerVwc}% VWC (${params.autoMadPct}% available water)${probeNote}.`;
   }
 
   if (
@@ -311,42 +386,42 @@ export function getScientificDiagnosis(
     q.includes('fert') ||
     q.includes('grow')
   ) {
-    return `Day ${Math.round(physics.daysAfterTransplant)} (${activeStage.name}): crop water factor ${physics.activeKc}, root depth ${physics.activeRootDepthCm} cm. Feed ${activeStage.npkRatio} NPK targeting pH ${activeStage.targetPh} and VPD ${activeStage.targetVpd}. ${ecDriftNote}${plantNote}${probeNote}`;
+    return `Day ${Math.round(physics.daysAfterTransplant)} (${activeStage.name}, ${physics.gddAccum} GDD): Kc ${physics.activeKc}, root depth ${physics.activeRootDepthCm} cm, fertigation ${params.fertigationMode.toUpperCase()} (${physics.activeTargetEc} dS/m), pH ${physics.rootPh} (target ${activeStage.targetPh}), Ca flow ${physics.calciumStatus}, root O₂ ${physics.rootOxygenPct}%. Feed ${activeStage.npkRatio} NPK targeting VPD ${activeStage.targetVpd}. ${ecDriftNote}${plantNote}${probeNote}`;
   }
 
-  if (q.includes('auto') || q.includes('pulse') || q.includes('trigger')) {
+  if (q.includes('auto') || q.includes('pulse') || q.includes('soak') || q.includes('trigger') || q.includes('mad')) {
     if (params.modelId === 'hydroponic-nft') {
-      return `Auto mode cycles the NFT pump when Root Mat hydration drops below 36% and pauses at 42.5%. Current pump state is ${physics.irrigationActive ? 'ON' : 'WAITING'} with ${physics.efficiencyPct}% water efficiency${probeNote}.`;
+      return `Auto cycles the NFT pump below ${physics.autoTriggerVwc}% root mat (${params.autoMadPct}% threshold) and pauses at 42.5%. Pulse 10/20m is ${params.pulseIrrigation ? `ON (${physics.pulsePhase})` : 'OFF'}; current pump is ${physics.irrigationActive ? 'ON' : 'WAITING'} at ${physics.efficiencyPct}% efficiency${probeNote}.`;
     }
-    return `Auto mode uses Management Allowed Depletion (MAD) hysteresis: emitters open when root suction reaches -28 kPa and shut off at Field Capacity (${profile.fcPct}% VWC). Valve is ${physics.irrigationActive ? 'ACTIVE' : 'RESTING'} (${physics.efficiencyPct}% efficiency)${probeNote}.`;
+    return `Auto triggers at ${physics.autoTriggerVwc}% VWC (${params.autoMadPct}% Readily Available Water) or -28 kPa suction and stops at Field Capacity (${profile.fcPct}%). Pulse 10/20m is ${params.pulseIrrigation ? `ON (${physics.pulsePhase} — pausing 20m between 10m runs so capillary spread replaces deep percolation)` : 'OFF'}. Valve is ${physics.irrigationActive ? 'ACTIVE' : 'RESTING'} (${physics.efficiencyPct}% efficiency)${probeNote}.`;
   }
 
   if (q.includes('leach') || q.includes('drain') || q.includes('loss') || q.includes('nitrate') || q.includes('ec')) {
     if (params.modelId === 'hydroponic-nft') {
-      return `Unit 04 NFT recirculates nutrient solution in closed channels, keeping leaching at 0.0 L (efficiency ${physics.efficiencyPct}%). ${ecDriftNote}${probeNote}`;
+      return `Unit 04 NFT recirculates nutrient solution in closed channels, keeping leaching at 0.0 L (efficiency ${physics.efficiencyPct}%). pH ${physics.rootPh}, Ca flow ${physics.calciumStatus}. ${ecDriftNote}${probeNote}`;
     }
     if (physics.drainageMmHr > 0.6) {
-      return `Deep percolation is ${physics.drainageMmHr} mm/h (${physics.leachedLiters} L water, ${physics.leachedNitrateG} g nitrate flushed). ${ecDriftNote} Switch Water to Auto or lower flow below ${params.flow.toFixed(1)} L/hr${probeNote}.`;
+      return `Deep percolation is ${physics.drainageMmHr} mm/h (${physics.leachedLiters} L water, ${physics.leachedNitrateG} g nitrate flushed), dropping root O₂ to ${physics.rootOxygenPct}%. ${ecDriftNote} Enable Auto, toggle Pulse 10/20m, or lower flow below ${params.flow.toFixed(1)} L/hr${probeNote}.`;
     }
-    return `Leaching is minimal (${physics.drainageMmHr} mm/h, ${physics.leachedNitrateG} g nitrate lost) because root moisture (${physics.loamVwc}%) stays near Field Capacity (${profile.fcPct}%). ${ecDriftNote}${probeNote}`;
+    return `Leaching is minimal (${physics.drainageMmHr} mm/h, ${physics.leachedNitrateG} g nitrate lost) with root moisture ${physics.loamVwc}% near Field Capacity (${profile.fcPct}%), pH ${physics.rootPh}, Ca ${physics.calciumStatus}. ${ecDriftNote}${probeNote}`;
   }
 
-  if (q.includes('solar') || q.includes('pv') || q.includes('energy') || q.includes('power') || q.includes('cistern') || q.includes('tank') || q.includes('rain')) {
+  if (q.includes('solar') || q.includes('pv') || q.includes('energy') || q.includes('power') || q.includes('cistern') || q.includes('tank') || q.includes('rain') || q.includes('storm')) {
     const netKw = Number((physics.solarKw - physics.powerDrawKw).toFixed(2));
-    return `Solar PV array is generating ${physics.solarKw} kW against ${physics.powerDrawKw} kW active equipment load (${netKw >= 0 ? `+${netKw} kW off-grid surplus` : `${Math.abs(netKw)} kW battery/grid draw`}). Exterior rainwater cistern sits at ${physics.cisternLevelPct}% reserve (${physics.appliedLiters} L used so far)${probeNote}.`;
+    return `Solar PV array generates ${physics.solarKw} kW against ${physics.powerDrawKw} kW load (${netKw >= 0 ? `+${netKw} kW off-grid surplus` : `${Math.abs(netKw)} kW battery/grid draw`}). Exterior cistern is at ${physics.cisternLevelPct}% reserve (${physics.rainHarvestLiters} L roof rain harvested vs ${physics.appliedLiters} L irrigated)${probeNote}.`;
   }
 
   if (q.includes('dew') || q.includes('condens') || q.includes('humid') || q.includes('mold') || q.includes('night')) {
     const dewMargin = Number((physics.climate.tempC - physics.climate.dewPointC).toFixed(1));
-    return `Polyhouse air (${physics.climate.tempC}°C, ${physics.climate.rhPct}% RH) is ${dewMargin}°C above dew point (${physics.climate.dewPointC}°C). ${dewMargin < 2.2 || physics.climate.rhPct >= 84 ? 'Condensation risk on the UV polyfilm roof—open the ridge vent or run fans gently to protect foliage.' : 'Canopy surfaces stay dry with safe fungal margin.'}${plantNote}${probeNote}`;
+    return `Polyhouse air (${physics.climate.tempC}°C, ${physics.climate.rhPct}% RH) is ${dewMargin}°C above dew point (${physics.climate.dewPointC}°C), yielding ${physics.climate.condensationGhr} g/h roof condensation (Thermal Blanket: ${physics.climate.thermalBlanketActive ? 'ON' : 'OFF'}, HAF: ${physics.climate.hafActive ? 'ON' : 'OFF'}). ${physics.climate.condensationGhr >= 5 || dewMargin < 2.2 || physics.climate.rhPct >= 84 ? 'Condensation risk on the UV polyfilm roof—open the ridge vent, run HAF stirring fans, or close night thermal curtain.' : 'Canopy surfaces stay dry with safe fungal margin.'}${plantNote}${probeNote}`;
   }
 
   if (q.includes('water table') || q.includes('perched') || q.includes('bedrock') || q.includes('horizon') || q.includes('layer')) {
-    return `${profile.name} (${profile.sandPct}% sand / ${profile.siltPct}% silt / ${profile.clayPct}% clay, bulk density ${profile.bulkDensityGCm3} g/cm³) routes water across O/Ap (${physics.topsoilVwc}%), B1 Root Zone (${physics.loamVwc}%), and B2 Subsoil (${physics.subsoilVwc}%) down to the C/R bedrock French drains. ${physics.subsoilVwc > profile.fcPct + 1 ? 'A perched saturation band is rising in B2—reduce flow or switch to Auto drip.' : 'Subsoil stays well-aerated above the drain tiles.'}${probeNote}`;
+    return `${profile.name} (${profile.sandPct}% sand / ${profile.siltPct}% silt / ${profile.clayPct}% clay, bulk density ${profile.bulkDensityGCm3} g/cm³) routes water across O/Ap (${physics.topsoilVwc}%), B1 Root Zone (${physics.loamVwc}%), and B2 Subsoil (${physics.subsoilVwc}%) down to the C/R bedrock French drains. Root O₂ is ${physics.rootOxygenPct}%. ${physics.subsoilVwc > profile.fcPct + 1 ? 'A perched saturation band is rising in B2—reduce flow or switch to Auto drip.' : 'Subsoil stays well-aerated above the drain tiles.'}${probeNote}`;
   }
 
   if (q.includes('depth') || q.includes('slice') || q.includes('shallow') || q.includes('root')) {
-    return `Active root depth is ${physics.activeRootDepthCm} cm vs ${params.depth} cm soil profile slice. ${params.depth < physics.activeRootDepthCm ? 'Notice how shallow soil depth shrinks the available moisture buffer, triggering faster drainage when over-watered.' : 'The soil profile comfortably houses the full branching root zone.'}${plantNote}${probeNote}`;
+    return `Active root depth is ${physics.activeRootDepthCm} cm vs ${params.depth} cm soil profile slice (root O₂ ${physics.rootOxygenPct}%, pH ${physics.rootPh}, Ca ${physics.calciumStatus}). ${params.depth < physics.activeRootDepthCm ? 'Notice how shallow soil depth shrinks the available moisture buffer, triggering faster drainage when over-watered.' : 'The soil profile comfortably houses the full branching root zone.'}${plantNote}${probeNote}`;
   }
 
   if (q.includes('ksat') || q.includes('soil') || q.includes('clay') || q.includes('sandy') || q.includes('silty')) {
@@ -362,5 +437,5 @@ export function getScientificDiagnosis(
       : params.climateMode === 'night'
         ? 'Night'
         : `Solar ${physics.climate.solarElevationDeg}°`;
-  return `Day ${Math.round(physics.daysAfterTransplant)} (${activeStage.name} · ${climateNote}): Kc ${physics.activeKc}, VPD ${physics.climate.vpdKpa} kPa (${vpdDiag.label}), Crop use ${physics.etMmHr} mm/h, ${ecDriftNote} Yield est. ${physics.biomassKgSqM} kg/m²${plantNote}${probeNote}.`;
+  return `Day ${Math.round(physics.daysAfterTransplant)} (${activeStage.name} · ${climateNote}, ${params.weatherId}): DLI ${physics.climate.dliMolSqM} mol/m²d, ${physics.gddAccum} GDD, Photosynthesis ${physics.photosynthesisUmol} µmol/m²s, VPD ${physics.climate.vpdKpa} kPa (${vpdDiag.label}), Root O₂ ${physics.rootOxygenPct}%, Ca ${physics.calciumStatus}. ${ecDriftNote} Yield est. ${physics.biomassKgSqM} kg/m²${plantNote}${probeNote}.`;
 }

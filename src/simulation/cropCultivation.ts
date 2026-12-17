@@ -1,9 +1,11 @@
 import {
+  ClimateProfileId,
   CropStageId,
   CultivationStagePlan,
   FarmModelId,
   PolyhouseClimateState,
   SimulationState,
+  WeatherId,
 } from '../types/classroom';
 
 export interface CropCultivationCalendar {
@@ -337,6 +339,117 @@ const SEASON_PARAMS = {
   winter: { declinationDeg: -21.5, baseTempC: 18.6, ampTempC: 6.0, ambientDewC: 10.8, peakIrradiance: 620 },
 } as const;
 
+export const WEATHER_PARAMS: Record<
+  WeatherId,
+  {
+    label: string;
+    sunMult: number;
+    outTempDelta: number;
+    rhDelta: number;
+    windMs: number;
+    rainMmHr: number;
+    cloudCoverPct: number;
+  }
+> = {
+  clear: {
+    label: 'Clear',
+    sunMult: 1.0,
+    outTempDelta: 0,
+    rhDelta: 0,
+    windMs: 2.2,
+    rainMmHr: 0,
+    cloudCoverPct: 14,
+  },
+  cloudy: {
+    label: 'Cloudy',
+    sunMult: 0.54,
+    outTempDelta: -1.8,
+    rhDelta: 12,
+    windMs: 3.6,
+    rainMmHr: 0,
+    cloudCoverPct: 78,
+  },
+  rain: {
+    label: 'Rain',
+    sunMult: 0.28,
+    outTempDelta: -4.0,
+    rhDelta: 30,
+    windMs: 5.8,
+    rainMmHr: 18.5,
+    cloudCoverPct: 96,
+  },
+  'hot-wind': {
+    label: 'Hot Wind',
+    sunMult: 1.06,
+    outTempDelta: 4.6,
+    rhDelta: -18,
+    windMs: 7.8,
+    rainMmHr: 0,
+    cloudCoverPct: 10,
+  },
+};
+
+export const CLIMATE_PROFILES: Record<
+  ClimateProfileId,
+  {
+    label: string;
+    ventTempC: number;
+    ventRhPct: number;
+    shadeWm2: number;
+    fanTempC: number;
+    fanWm2: number;
+    fogTempC: number;
+    fogRhPct: number;
+    ledParMin: number;
+    hafRhPct: number;
+    nightBlanketBelowC: number;
+    targetDliRange: readonly [number, number];
+  }
+> = {
+  balanced: {
+    label: 'Balanced',
+    ventTempC: 24.5,
+    ventRhPct: 84,
+    shadeWm2: 500,
+    fanTempC: 27.2,
+    fanWm2: 460,
+    fogTempC: 28.5,
+    fogRhPct: 68,
+    ledParMin: 240,
+    hafRhPct: 70,
+    nightBlanketBelowC: 17.5,
+    targetDliRange: [18, 26],
+  },
+  propagation: {
+    label: 'Propagate',
+    ventTempC: 27.5,
+    ventRhPct: 91,
+    shadeWm2: 380,
+    fanTempC: 29.2,
+    fanWm2: 540,
+    fogTempC: 25.0,
+    fogRhPct: 78,
+    ledParMin: 260,
+    hafRhPct: 64,
+    nightBlanketBelowC: 19.5,
+    targetDliRange: [12, 18],
+  },
+  'cool-dry': {
+    label: 'Cool-Dry',
+    ventTempC: 22.8,
+    ventRhPct: 75,
+    shadeWm2: 600,
+    fanTempC: 25.4,
+    fanWm2: 410,
+    fogTempC: 30.8,
+    fogRhPct: 54,
+    ledParMin: 210,
+    hafRhPct: 60,
+    nightBlanketBelowC: 15.5,
+    targetDliRange: [20, 30],
+  },
+};
+
 export function computePolyhouseClimate(
   state: SimulationState,
   lai: number,
@@ -354,71 +467,150 @@ export function computePolyhouseClimate(
   const solarHour = Number((((rawHour % 24) + 24) % 24).toFixed(2));
 
   const season = SEASON_PARAMS[state.seasonId ?? 'summer'];
+  const weather = WEATHER_PARAMS[state.weatherId ?? 'clear'];
+  const profile = CLIMATE_PROFILES[state.climateProfileId ?? 'balanced'];
   const latRad = (22.5 * Math.PI) / 180; // Agricultural subtropical belt (~22.5°N)
   const decRad = (season.declinationDeg * Math.PI) / 180;
-  const hourAngleRad = ((solarHour - 12) * 15 * Math.PI) / 180;
 
-  // True astronomical solar elevation: sin(alpha) = sin(phi)sin(delta) + cos(phi)cos(delta)cos(H)
-  const sinElev = Math.max(
-    -1,
-    Math.min(
-      1,
-      Math.sin(latRad) * Math.sin(decRad) +
-        Math.cos(latRad) * Math.cos(decRad) * Math.cos(hourAngleRad),
-    ),
-  );
-  const solarElevationDeg = Number(((Math.asin(sinElev) * 180) / Math.PI).toFixed(1));
-  const dayFactor = Math.max(0, sinElev);
-  const solarWm2 = Math.round(season.peakIrradiance * Math.pow(dayFactor, 1.08));
+  const evalSolarAt = (hr: number) => {
+    const ha = ((hr - 12) * 15 * Math.PI) / 180;
+    const sinE = Math.max(
+      -1,
+      Math.min(
+        1,
+        Math.sin(latRad) * Math.sin(decRad) +
+          Math.cos(latRad) * Math.cos(decRad) * Math.cos(ha),
+      ),
+    );
+    const elevDeg = (Math.asin(sinE) * 180) / Math.PI;
+    const dFac = Math.max(0, sinE);
+    const baseWm2 = season.peakIrradiance * Math.pow(dFac, 1.08);
+    return { elevDeg, baseWm2 };
+  };
+
+  const nowSolar = evalSolarAt(solarHour);
+  const solarElevationDeg = Number(nowSolar.elevDeg.toFixed(1));
+  // Subtle passing cloud undulation when cloudy or rainy
+  const cloudRipple =
+    state.weatherId === 'cloudy'
+      ? 0.88 + Math.sin(simHours * 2.1 + solarHour * 1.3) * 0.12
+      : state.weatherId === 'rain'
+        ? 0.92 + Math.cos(simHours * 2.7) * 0.08
+        : 1.0;
+  const solarWm2 = Math.round(nowSolar.baseWm2 * weather.sunMult * cloudRipple);
   const outsidePar = Math.round(solarWm2 * 1.94);
 
   // Outdoor air temperature lags peak solar radiation (~14:30 peak, ~02:30 trough)
   const thermalWave = Math.cos(((solarHour - 14.5) / 12) * Math.PI);
-  const outsideTempC = Number((season.baseTempC + season.ampTempC * thermalWave).toFixed(1));
+  const outsideTempC = Number(
+    (season.baseTempC + weather.outTempDelta + season.ampTempC * thermalWave).toFixed(1),
+  );
   const esOut = saturationVaporPressureKpa(outsideTempC);
-  const eaOut = saturationVaporPressureKpa(season.ambientDewC);
-  const outsideRhPct = Math.round(Math.max(30, Math.min(94, (eaOut / esOut) * 100)));
+  const eaOutBase = saturationVaporPressureKpa(season.ambientDewC);
+  const baseRhOut = (eaOutBase / esOut) * 100;
+  const outsideRhPct = Math.round(Math.max(20, Math.min(96, baseRhOut + weather.rhDelta)));
+  const eaOut = (esOut * outsideRhPct) / 100;
+
+  // Dynamic wind gust variation around weather preset speed
+  const windMs = Number(
+    Math.max(0.4, weather.windMs + Math.sin(simHours * 3.4 + solarHour) * 0.55).toFixed(1),
+  );
+  const rainMmHr = weather.rainMmHr;
+  const cloudCoverPct = Math.round(
+    Math.max(5, Math.min(100, weather.cloudCoverPct + Math.sin(simHours * 1.7) * 5)),
+  );
 
   const isOpenField = state.modelId === 'open-furrow';
+  const isNightScreenWindow = solarElevationDeg <= 2.0;
 
-  // Automatic setpoints or manual actuator overrides
+  // Automatic setpoints driven by selected commercial ClimateProfileId or manual actuator overrides
   const shadeActive = isOpenField
     ? false
     : state.autoClimate
-      ? solarWm2 > 500
-      : state.shadeOverride;
+      ? solarWm2 > profile.shadeWm2 ||
+        (isNightScreenWindow && outsideTempC < profile.nightBlanketBelowC)
+      : Boolean(state.shadeOverride);
+
+  // Shade screen closed during night cold acts as an Aluminet energy thermal curtain
+  const thermalBlanketActive = !isOpenField && shadeActive && isNightScreenWindow;
+
   const ventOpen = isOpenField
     ? true
     : state.autoClimate
-      ? outsideTempC > 24.5 || solarWm2 > 280
-      : state.ventOverride;
+      ? rainMmHr > 0
+        ? outsideTempC > profile.ventTempC + 2.5
+        : outsideTempC > profile.ventTempC ||
+          solarWm2 > profile.shadeWm2 * 0.62 ||
+          outsideRhPct > profile.ventRhPct
+      : Boolean(state.ventOverride);
+
   const fansActive = isOpenField
     ? false
     : state.autoClimate
-      ? outsideTempC > 27.2 || solarWm2 > 460
-      : state.fanOverride;
+      ? outsideTempC > profile.fanTempC || solarWm2 > profile.fanWm2
+      : Boolean(state.fanOverride);
+
   const foggerActive = isOpenField
     ? false
     : state.autoClimate
-      ? outsideTempC > 29.0 && outsideRhPct < 68 && lai > 0.7
-      : state.foggerOverride;
+      ? outsideTempC > profile.fogTempC && outsideRhPct < profile.fogRhPct && lai > 0.6
+      : Boolean(state.foggerOverride);
+
   const growLightActive = isOpenField
     ? false
     : state.autoClimate
-      ? outsidePar < 240 && solarHour >= 5.5 && solarHour <= 21.5
-      : state.growLightOverride;
+      ? outsidePar < profile.ledParMin && solarHour >= 5.5 && solarHour <= 21.5
+      : Boolean(state.growLightOverride);
+
+  const hafActive = isOpenField
+    ? false
+    : state.autoClimate
+      ? !fansActive && (outsideRhPct > profile.hafRhPct || solarWm2 > 140 || thermalBlanketActive)
+      : Boolean(state.hafOverride);
+
+  // Commercial CO2 enrichment runs during photosynthetic daylight only when exhaust/vents are shut
+  const co2DosingActive = isOpenField
+    ? false
+    : state.autoClimate
+      ? !ventOpen && !fansActive && solarHour >= 6.5 && solarHour <= 17.5 && lai > 0.5
+      : Boolean(state.co2Override);
 
   // Canopy-level Photosynthetically Active Radiation (PAR)
   const glazingTrans = isOpenField ? 1.0 : 0.84;
-  const shadeTrans = shadeActive ? 0.5 : 1.0;
+  const shadeTrans = shadeActive && !thermalBlanketActive ? 0.5 : 1.0;
   const growLightPar = growLightActive ? 185 : 0;
   const parUmol = Math.round(outsidePar * glazingTrans * shadeTrans + growLightPar);
+
+  // Integrate Daily Light Integral (mol m-2 d-1) from 05:00 up to current solarHour
+  let dliMolSqM = 0;
+  const startHr = 5.0;
+  const endHr = Math.max(startHr, solarHour);
+  const stepHr = 0.5;
+  for (let h = startHr; h < endHr; h += stepHr) {
+    const sampleSolar = evalSolarAt(Math.min(24, h + stepHr * 0.5));
+    const sOutPar = sampleSolar.baseWm2 * weather.sunMult * 1.94;
+    const sShade =
+      !isOpenField &&
+      (state.autoClimate ? sampleSolar.baseWm2 * weather.sunMult > profile.shadeWm2 : Boolean(state.shadeOverride))
+        ? 0.5
+        : 1.0;
+    const sLed =
+      !isOpenField &&
+      (state.autoClimate
+        ? sOutPar < profile.ledParMin && h >= 5.5 && h <= 21.5
+        : Boolean(state.growLightOverride))
+        ? 185
+        : 0;
+    const stepPar = sOutPar * glazingTrans * sShade + sLed;
+    dliMolSqM += stepPar * 0.0036 * stepHr;
+  }
+  dliMolSqM = Number(dliMolSqM.toFixed(1));
 
   // Equilibrium greenhouse thermal balance + first-order structural thermal inertia ODE (dT/dt)
   let eqTempC = outsideTempC;
   if (!isOpenField) {
-    const solarHeatGain = (solarWm2 / 820) * (shadeActive ? 2.4 : 6.4);
-    const roofInsulationGain = 1.05;
+    const solarHeatGain = (solarWm2 / 820) * (shadeActive && !thermalBlanketActive ? 2.4 : 6.4);
+    const roofInsulationGain = thermalBlanketActive ? 2.95 : 1.05;
     const ledHeatGain = growLightActive ? 0.55 : 0;
     eqTempC += roofInsulationGain + solarHeatGain + ledHeatGain;
 
@@ -431,6 +623,9 @@ export function computePolyhouseClimate(
       eqTempC -= (1.1 + (solarWm2 / 820) * 2.6) * dryHeadroom;
     }
 
+    // Wind convective cooling across the polyfilm cladding
+    eqTempC -= Math.max(0, windMs - 2.2) * (ventOpen ? 0.24 : 0.12);
+
     // Wet-bulb lower bound prevents unphysical cooling below evaporative equilibrium
     const approxWetBulbC = outsideTempC - (100 - outsideRhPct) * 0.135;
     eqTempC = Math.max(approxWetBulbC + 0.9, eqTempC);
@@ -438,13 +633,25 @@ export function computePolyhouseClimate(
 
   let tempC = eqTempC;
   if (typeof prevTempC === 'number' && typeof dtHr === 'number' && dtHr > 0) {
-    // Structural & canopy thermal time constant tau (hours): faster when actively ventilated
     const tauHr = isOpenField ? 0.25 : fansActive ? 0.42 : ventOpen ? 0.65 : 1.15;
     const relax = 1 - Math.exp(-dtHr / tauHr);
     tempC = prevTempC + (eqTempC - prevTempC) * relax;
   }
 
-  // Indoor water vapor pressure balance (outside vapor + transpiration + irrigation + foggers)
+  // Pad-to-fan axial microclimate gradient: HAF fans homogenize the temperature pocket
+  const padCoolingDelta = isOpenField
+    ? 0
+    : fansActive
+      ? 1.5 + Math.max(0, (100 - outsideRhPct) * 0.025)
+      : !ventOpen
+        ? 0.5 + (solarWm2 / 850) * 0.9
+        : 0.35;
+  const hafMixingFactor = hafActive ? 0.42 : 1.0;
+  const halfSpan = padCoolingDelta * 0.5 * hafMixingFactor;
+  const padSideTempC = Number((tempC - halfSpan).toFixed(1));
+  const fanSideTempC = Number((tempC + halfSpan).toFixed(1));
+
+  // Indoor water vapor pressure balance (outside vapor + transpiration + irrigation + foggers + HAF/vent mix)
   let eaIn = eaOut + lai * 0.065;
   if (irrigationActive) eaIn += 0.055;
   if (!isOpenField && foggerActive) {
@@ -454,27 +661,51 @@ export function computePolyhouseClimate(
     eaIn -= (eaIn - eaOut) * 0.45;
   }
   if (!isOpenField && ventOpen) {
-    eaIn -= (eaIn - eaOut) * 0.28;
+    eaIn -= (eaIn - eaOut) * (0.28 + Math.min(0.25, windMs * 0.03));
+  }
+  if (!isOpenField && hafActive && !foggerActive) {
+    eaIn -= (eaIn - eaOut) * 0.08;
   }
 
   const esIn = saturationVaporPressureKpa(tempC);
-  const clampedEa = Math.min(esIn * 0.94, Math.max(esIn * 0.3, eaIn));
+  const clampedEa = Math.min(esIn * 0.94, Math.max(esIn * 0.25, eaIn));
   const rhPct = Math.round((clampedEa / esIn) * 100);
   const vpdKpa = Number(Math.max(0.08, esIn - clampedEa).toFixed(2));
   const dewPointC = dewPointFromVaporPressure(clampedEa);
 
-  // Indoor CO2 mass balance (photosynthetic drawdown vs night respiration vs air exchange)
+  // Indoor CO2 mass balance (photosynthetic drawdown vs night respiration + active CO2 enrichment dosing)
   const uptake = (parUmol / 1100) * lai * 24;
   const respiration = parUmol < 80 ? 55 + lai * 8 : 12;
   const airExchangeMix = isOpenField
     ? 1.0
     : fansActive && ventOpen
-      ? 0.88
+      ? 0.9
       : fansActive || ventOpen
-        ? 0.68
-        : 0.22;
-  const unmixedCo2 = 420 - uptake + respiration;
+        ? 0.7
+        : 0.2;
+  const baseAmbientCo2 = co2DosingActive
+    ? ventOpen || fansActive
+      ? 475 // Venting purges dosed CO2 quickly
+      : 920
+    : 420;
+  const unmixedCo2 = baseAmbientCo2 - uptake + respiration;
   const co2Ppm = Math.round(420 + (unmixedCo2 - 420) * (1 - airExchangeMix * 0.82));
+
+  // Glazing film temperature rises sharply under night thermal blanket, cutting condensation drip
+  const blanketWarmBias = thermalBlanketActive ? 2.4 : 0;
+  const glazingTempC = isOpenField
+    ? outsideTempC + 4
+    : outsideTempC + (tempC - outsideTempC) * 0.34 + blanketWarmBias;
+  const dewDepression = dewPointC - glazingTempC;
+  const condensationGhr = isOpenField
+    ? 0
+    : Number(
+        Math.max(
+          0,
+          (dewDepression > -0.4 ? (dewDepression + 0.4) * 34 : 0) +
+            (rhPct >= 86 ? (rhPct - 86) * 2.8 : 0) * (hafActive ? 0.72 : 1.0),
+        ).toFixed(1),
+      );
 
   return {
     solarHour,
@@ -493,5 +724,55 @@ export function computePolyhouseClimate(
     fansActive,
     foggerActive,
     growLightActive,
+    condensationGhr,
+    cloudCoverPct,
+    windMs,
+    rainMmHr,
+    hafActive,
+    co2DosingActive,
+    thermalBlanketActive,
+    dliMolSqM,
+    padSideTempC,
+    fanSideTempC,
   };
+}
+
+export function parseStageTargetPh(targetPh: string): { min: number; max: number; mid: number } {
+  const matches = targetPh.match(/\d+(?:\.\d+)?/g);
+  if (!matches || matches.length === 0) return { min: 5.8, max: 6.2, mid: 6.0 };
+  const min = Number(matches[0]);
+  const max = matches.length > 1 ? Number(matches[1]) : min;
+  return {
+    min,
+    max,
+    mid: Number(((min + max) / 2).toFixed(2)),
+  };
+}
+
+export function computePhotosynthesisUmol(
+  modelId: FarmModelId,
+  parUmol: number,
+  co2Ppm: number,
+  tempC: number,
+  vpdKpa: number,
+  lai: number,
+  stressFactor: number,
+): number {
+  if (parUmol < 12) {
+    // Dark mitochondrial respiration
+    return Number((-1.1 - lai * 0.25).toFixed(1));
+  }
+  const parSaturation = parUmol / (parUmol + 420);
+  const co2Factor = (co2Ppm - 50) / (co2Ppm + 260);
+  const optTemp = modelId === 'hydroponic-nft' ? 20.5 : 24.5;
+  const tempDiff = tempC - optTemp;
+  const thermalFactor = Math.max(0.28, Math.exp(-(tempDiff * tempDiff) / 155));
+  const vpdClosure = vpdKpa > 1.35 ? Math.max(0.45, 1 - (vpdKpa - 1.35) * 0.38) : 1.0;
+  const canopyIntercept = 1 - Math.exp(-0.62 * Math.max(0.3, lai));
+  const aMax = modelId === 'hydroponic-nft' ? 24.0 : 32.0;
+
+  const netAssimilation =
+    aMax * parSaturation * co2Factor * thermalFactor * vpdClosure * canopyIntercept * stressFactor -
+    1.15;
+  return Number(Math.max(-1.8, netAssimilation).toFixed(1));
 }

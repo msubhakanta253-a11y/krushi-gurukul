@@ -3,17 +3,21 @@ import { AgriSceneManager } from '../scene/AgriSceneManager';
 import {
   CameraPreset,
   ClimateMode,
+  ClimateProfileId,
   PhysicsSnapshot,
   PlantTelemetry,
   SensorNodeTelemetry,
   SimulationState,
   ViewMode,
+  WeatherId,
 } from '../types/classroom';
 import { SENSOR_NODE_SPECS } from '../data/agronomyData';
 import {
+  CLIMATE_PROFILES,
   classifyVpdStatus,
   CULTIVATION_PLANS,
   formatSolarClock,
+  WEATHER_PARAMS,
 } from '../simulation/cropCultivation';
 
 interface ClassroomViewportProps {
@@ -22,10 +26,14 @@ interface ClassroomViewportProps {
   isVisible: boolean;
   isExpanded: boolean;
   onToggleExpand: () => void;
+  showExpandedDrawer?: boolean;
+  onToggleExpandedDrawer?: () => void;
   onModeChange: (mode: ViewMode) => void;
   onTogglePlay: () => void;
   onSpeedChange: (speed: 1 | 5 | 20) => void;
   onClimateModeChange: (mode: ClimateMode) => void;
+  onWeatherChange: (weatherId: WeatherId) => void;
+  onClimateProfileChange: (profileId: ClimateProfileId) => void;
   onScrubSolarHour: (hour: number) => void;
   onAdvanceDays: (days: number) => void;
   onScrubCropDay: (targetDat: number) => void;
@@ -35,6 +43,8 @@ interface ClassroomViewportProps {
   onToggleFan: () => void;
   onToggleFogger: () => void;
   onToggleGrowLight: () => void;
+  onToggleHaf: () => void;
+  onToggleCo2: () => void;
   onOpenPlan: () => void;
   onSensorChange?: (sensor: SensorNodeTelemetry | null) => void;
   onPlantChange?: (plant: PlantTelemetry | null) => void;
@@ -48,6 +58,7 @@ const MODE_OPTIONS: Array<{ id: ViewMode; label: string; keyHint: string }> = [
 
 const CAMERA_PRESETS: Array<{ id: CameraPreset; label: string }> = [
   { id: 'isometric', label: 'Iso' },
+  { id: 'interior', label: 'Inside' },
   { id: 'profile', label: 'Side' },
   { id: 'topdown', label: 'Top' },
 ];
@@ -58,6 +69,9 @@ const CLIMATE_OPTIONS: Array<{ id: ClimateMode; label: string }> = [
   { id: 'night', label: 'Night' },
 ];
 
+const WEATHER_OPTIONS: WeatherId[] = ['clear', 'cloudy', 'rain', 'hot-wind'];
+const PROFILE_OPTIONS: ClimateProfileId[] = ['balanced', 'propagation', 'cool-dry'];
+
 const SPEED_OPTIONS: Array<1 | 5 | 20> = [1, 5, 20];
 
 export function ClassroomViewport({
@@ -66,10 +80,14 @@ export function ClassroomViewport({
   isVisible,
   isExpanded,
   onToggleExpand,
+  showExpandedDrawer = false,
+  onToggleExpandedDrawer,
   onModeChange,
   onTogglePlay,
   onSpeedChange,
   onClimateModeChange,
+  onWeatherChange,
+  onClimateProfileChange,
   onScrubSolarHour,
   onAdvanceDays,
   onScrubCropDay,
@@ -79,6 +97,8 @@ export function ClassroomViewport({
   onToggleFan,
   onToggleFogger,
   onToggleGrowLight,
+  onToggleHaf,
+  onToggleCo2,
   onOpenPlan,
   onSensorChange,
   onPlantChange,
@@ -137,14 +157,14 @@ export function ClassroomViewport({
     sceneRef.current?.updatePhysics(physics, simState);
   }, [physics, simState]);
 
-  // Refresh renderer size when returning to the 3D Lab tab or toggling Theater View
+  // Refresh renderer size when returning to the 3D Lab tab or toggling Expanded / Drawer layout
   useEffect(() => {
     if (isVisible) {
       window.requestAnimationFrame(() => {
         sceneRef.current?.refreshLayout();
       });
     }
-  }, [isVisible, isExpanded]);
+  }, [isVisible, isExpanded, showExpandedDrawer]);
 
   // Keyboard shortcuts for modes (1, 2, 3), space (Play/Pause), reset (R), and HUD toggle (H)
   useEffect(() => {
@@ -231,14 +251,174 @@ export function ClassroomViewport({
         ? 'text-light-secondary'
         : 'text-light-primary';
 
+  const renderInspectorBody = () => {
+    if (selectedSensor) {
+      return (
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-label text-label-md text-light-primary truncate">
+              {selectedSensor.label} · {selectedSensor.zone}
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleFocusActive}
+                title="Focus camera on sensor"
+                className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-primary font-mono text-mono-sm text-light-on-surface cursor-pointer"
+              >
+                Focus
+              </button>
+              <button
+                type="button"
+                onClick={handleCloseSensor}
+                aria-label="Close sensor details"
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-body-md">close</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between font-mono text-mono-sm tabular-nums">
+              <span className="text-light-on-surface-variant">Soil Moisture</span>
+              <span className="text-light-primary">{selectedSensor.moisturePct}%</span>
+            </div>
+            <svg viewBox="0 0 200 10" className="w-full h-2.5" aria-hidden="true">
+              <rect x="0" y="2" width="200" height="6" rx="2" fill="#26322B" />
+              <rect
+                x="0"
+                y="2"
+                width={Math.max(4, Math.min(200, (selectedSensor.moisturePct / 50) * 200))}
+                height="6"
+                rx="2"
+                fill="#5EEAD4"
+              />
+            </svg>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1 font-mono text-mono-sm tabular-nums text-light-on-surface">
+            <span>{selectedSensor.matricKpa} kPa</span>
+            <span>EC {selectedSensor.ecDsM}</span>
+            <span className="text-right">{selectedSensor.tempC}°C</span>
+          </div>
+
+          <div className="flex items-center gap-1 pt-2 border-t border-light-outline-variant">
+            {SENSOR_NODE_SPECS.map((spec) => (
+              <button
+                key={spec.id}
+                type="button"
+                onClick={() => sceneRef.current?.selectSensorById(spec.id)}
+                className={`flex-1 py-1 rounded-sm font-mono text-mono-sm transition-colors duration-150 cursor-pointer ${
+                  selectedSensor.id === spec.id
+                    ? 'bg-light-primary text-light-on-primary'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant hover:text-light-on-surface'
+                }`}
+              >
+                {spec.id}
+              </button>
+            ))}
+          </div>
+        </>
+      );
+    }
+
+    if (selectedPlant) {
+      return (
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-label text-label-md text-light-secondary truncate">
+              {selectedPlant.cropName} · Bed {selectedPlant.bedIndex}-{selectedPlant.slotIndex}
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => sceneRef.current?.stepPlantSelection(-1)}
+                aria-label="Previous plant"
+                className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-secondary font-mono text-mono-sm text-light-on-surface cursor-pointer"
+              >
+                ←
+              </button>
+              <button
+                type="button"
+                onClick={() => sceneRef.current?.stepPlantSelection(1)}
+                aria-label="Next plant"
+                className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-secondary font-mono text-mono-sm text-light-on-surface cursor-pointer"
+              >
+                →
+              </button>
+              <button
+                type="button"
+                onClick={handleFocusActive}
+                title="Focus camera on plant"
+                className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-secondary font-mono text-mono-sm text-light-on-surface cursor-pointer"
+              >
+                Focus
+              </button>
+              <button
+                type="button"
+                onClick={handleClosePlant}
+                aria-label="Close plant details"
+                className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-body-md">close</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between font-mono text-mono-sm tabular-nums">
+              <span className="text-light-on-surface-variant">Leaf Activity</span>
+              <span className="text-light-secondary">
+                {selectedPlant.stomatalConductanceMmol} mmol/m²s
+              </span>
+            </div>
+            <svg viewBox="0 0 200 10" className="w-full h-2.5" aria-hidden="true">
+              <rect x="0" y="2" width="200" height="6" rx="2" fill="#26322B" />
+              <rect
+                x="0"
+                y="2"
+                width={Math.max(
+                  4,
+                  Math.min(200, (selectedPlant.stomatalConductanceMmol / 450) * 200),
+                )}
+                height="6"
+                rx="2"
+                fill="#FB923C"
+              />
+            </svg>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-mono-sm tabular-nums text-light-on-surface">
+            <span>Uptake: {selectedPlant.leafTranspirationGhr} g/h</span>
+            <span>Height: {selectedPlant.heightCm} cm</span>
+            <span>
+              {selectedPlant.qualityMetricLabel}: {selectedPlant.qualityMetricValue}
+            </span>
+            <span>Growth: {selectedPlant.growthPct}%</span>
+          </div>
+
+          <div className="flex items-center justify-between pt-2 border-t border-light-outline-variant font-mono text-mono-sm text-light-on-surface-variant tabular-nums">
+            <span>{selectedPlant.stageLabel}</span>
+            <span className="text-light-primary">{selectedPlant.turgorStatus}</span>
+          </div>
+        </>
+      );
+    }
+
+    return null;
+  };
+
+  const hasSelection = Boolean(selectedSensor || selectedPlant);
+
   return (
     <article
       id="classroom-viewport"
       className={`${
         isExpanded ? 'lg:col-span-12' : 'lg:col-span-8 xl:col-span-9'
-      } flex flex-col gap-3 p-4 rounded bg-light-surface-container-lowest border border-light-outline-variant`}
+      } flex flex-col gap-2.5 p-3.5 rounded bg-light-surface-container-lowest border border-light-outline-variant`}
     >
-      {/* Clean Single-Row Viewport Toolbar */}
+      {/* Top Viewport Action Toolbar */}
       <header className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -296,37 +476,69 @@ export function ClassroomViewport({
           </button>
         </div>
 
-        {/* 3D View Layer Switcher */}
-        <div
-          role="group"
-          aria-label="3D view layer"
-          className="inline-flex items-center rounded-sm bg-light-surface-container-low p-0.5 gap-0.5"
-        >
-          {MODE_OPTIONS.map((opt) => {
-            const active = simState.mode === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={active}
-                title={`Switch to ${opt.label} (${opt.keyHint})`}
-                onClick={() => onModeChange(opt.id)}
-                className={`px-3 py-1 rounded-sm font-label text-label-md transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'bg-light-primary text-light-on-primary'
-                    : 'text-light-on-surface-variant hover:text-light-on-surface'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
+        {/* Right Group: 3D Layer Switcher + Expand/Drawer Controls */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="3D view layer"
+            className="inline-flex items-center rounded-sm bg-light-surface-container-low p-0.5 gap-0.5"
+          >
+            {MODE_OPTIONS.map((opt) => {
+              const active = simState.mode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  title={`Switch to ${opt.label} (${opt.keyHint})`}
+                  onClick={() => onModeChange(opt.id)}
+                  className={`px-3 py-1 rounded-sm font-label text-label-md transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-light-primary text-light-on-primary'
+                      : 'text-light-on-surface-variant hover:text-light-on-surface'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {isExpanded && onToggleExpandedDrawer && (
+            <button
+              type="button"
+              onClick={onToggleExpandedDrawer}
+              aria-expanded={showExpandedDrawer}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm border font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                showExpandedDrawer
+                  ? 'bg-light-surface-variant border-light-primary text-light-primary'
+                  : 'bg-light-surface-container-low border-light-outline-variant text-light-on-surface-variant hover:text-light-on-surface'
+              }`}
+            >
+              <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+                {showExpandedDrawer ? 'dock_to_right' : 'left_panel_open'}
+              </span>
+              <span>{showExpandedDrawer ? 'Hide Panel' : 'Show Panel'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleExpand}
+            aria-label={isExpanded ? 'Exit full width view' : 'Expand 3D view'}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border border-light-outline-variant bg-light-surface-container-low hover:border-light-primary font-label text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+              {isExpanded ? 'close_fullscreen' : 'open_in_full'}
+            </span>
+            <span>{isExpanded ? 'Compact' : 'Expand'}</span>
+          </button>
         </div>
       </header>
 
-      {/* Optional Climate & Growth Drawer (collapsed by default so main view stays calm) */}
+      {/* Collapsible Climate & Growth Timeline Drawer */}
       {showClimateDrawer && (
-        <div className="flex flex-col gap-3 pt-3 pb-2 border-t border-light-outline-variant tabular-nums">
+        <div className="flex flex-col gap-2.5 pt-2.5 pb-2 border-t border-light-outline-variant tabular-nums">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <div
@@ -342,7 +554,7 @@ export function ClassroomViewport({
                       type="button"
                       aria-pressed={active}
                       onClick={() => onClimateModeChange(opt.id)}
-                      className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                      className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                         active
                           ? 'bg-light-secondary text-light-on-secondary'
                           : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -354,41 +566,98 @@ export function ClassroomViewport({
                 })}
               </div>
 
+              <div
+                role="group"
+                aria-label="Outdoor weather condition"
+                className="inline-flex items-center rounded-sm bg-light-surface-container-low p-0.5 gap-0.5"
+              >
+                {WEATHER_OPTIONS.map((wId) => {
+                  const active = simState.weatherId === wId;
+                  return (
+                    <button
+                      key={wId}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onWeatherChange(wId)}
+                      className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-light-primary text-light-on-primary'
+                          : 'text-light-on-surface-variant hover:text-light-on-surface'
+                      }`}
+                    >
+                      {WEATHER_PARAMS[wId].label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {simState.modelId !== 'open-furrow' && (
+                <div
+                  role="group"
+                  aria-label="Climate setpoint profile"
+                  className="inline-flex items-center rounded-sm bg-light-surface-container-low p-0.5 gap-0.5"
+                >
+                  {PROFILE_OPTIONS.map((pId) => {
+                    const active = simState.climateProfileId === pId;
+                    return (
+                      <button
+                        key={pId}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => onClimateProfileChange(pId)}
+                        title={`Auto climate setpoint: ${CLIMATE_PROFILES[pId].label} (${CLIMATE_PROFILES[pId].ventTempC}°C vent, DLI ${CLIMATE_PROFILES[pId].targetDliRange[0]}–${CLIMATE_PROFILES[pId].targetDliRange[1]})`}
+                        className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                          active
+                            ? 'bg-light-surface-variant text-light-primary'
+                            : 'text-light-on-surface-variant hover:text-light-on-surface'
+                        }`}
+                      >
+                        {CLIMATE_PROFILES[pId].label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => onAdvanceDays(1)}
-                className="px-2.5 py-1 rounded-sm bg-light-surface-container-low hover:bg-light-surface-container font-mono text-mono-sm text-light-on-surface transition-colors duration-150 ease-out whitespace-nowrap cursor-pointer"
+                className="px-2 py-1 rounded-sm bg-light-surface-container-low hover:bg-light-surface-container font-mono text-mono-sm text-light-on-surface transition-colors duration-150 ease-out whitespace-nowrap cursor-pointer"
               >
-                +1 Day
+                +1d
               </button>
               <button
                 type="button"
                 onClick={() => onAdvanceDays(5)}
-                className="px-2.5 py-1 rounded-sm bg-light-surface-container-low hover:bg-light-surface-container font-mono text-mono-sm text-light-on-surface transition-colors duration-150 ease-out whitespace-nowrap cursor-pointer"
+                className="px-2 py-1 rounded-sm bg-light-surface-container-low hover:bg-light-surface-container font-mono text-mono-sm text-light-on-surface transition-colors duration-150 ease-out whitespace-nowrap cursor-pointer"
               >
-                +5 Days
+                +5d
               </button>
               <button
                 type="button"
                 onClick={onOpenPlan}
-                className="px-2.5 py-1 rounded-sm font-label text-label-sm text-light-primary hover:underline whitespace-nowrap cursor-pointer"
+                className="px-2 py-1 rounded-sm font-label text-label-sm text-light-primary hover:underline whitespace-nowrap cursor-pointer"
               >
-                Full Growth Plan →
+                Growth Plan →
               </button>
             </div>
+          </div>
 
-            {simState.modelId !== 'open-furrow' && (
+          {simState.modelId !== 'open-furrow' && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div
                 role="group"
                 aria-label="Polyhouse equipment"
-                className="inline-flex flex-wrap items-center gap-0.5 rounded-sm bg-light-surface-container-low p-0.5"
+                className="flex flex-wrap items-center gap-0.5 rounded-sm bg-light-surface-container-low p-0.5"
               >
                 <button
                   type="button"
                   aria-pressed={simState.autoClimate}
                   onClick={onToggleAutoClimate}
-                  title="Automatically manage vent, shade screen, fans, foggers, and lights"
-                  className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                  title="Automatically manage all climate equipment using selected setpoint profile"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                     simState.autoClimate
                       ? 'bg-light-primary text-light-on-primary'
                       : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -400,8 +669,8 @@ export function ClassroomViewport({
                   type="button"
                   aria-pressed={physics.climate.ventOpen}
                   onClick={onToggleVent}
-                  title="Roof ridge vent"
-                  className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                  title="Roof ridge vent & roll-up side curtains"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                     physics.climate.ventOpen
                       ? 'bg-light-secondary text-light-on-secondary'
                       : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -413,21 +682,21 @@ export function ClassroomViewport({
                   type="button"
                   aria-pressed={physics.climate.shadeActive}
                   onClick={onToggleShade}
-                  title="Overhead 50% shade screen"
-                  className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                  title="Overhead Aluminet screen (50% day shade / night thermal energy blanket)"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                     physics.climate.shadeActive
                       ? 'bg-light-secondary text-light-on-secondary'
                       : 'text-light-on-surface-variant hover:text-light-on-surface'
                   }`}
                 >
-                  Shade
+                  {physics.climate.thermalBlanketActive ? 'Blanket' : 'Shade'}
                 </button>
                 <button
                   type="button"
                   aria-pressed={physics.climate.fansActive}
                   onClick={onToggleFan}
-                  title="Exhaust cooling fans"
-                  className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                  title="Exhaust cooling fans & cellulose pad wall"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                     physics.climate.fansActive
                       ? 'bg-light-secondary text-light-on-secondary'
                       : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -437,10 +706,23 @@ export function ClassroomViewport({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={physics.climate.hafActive}
+                  onClick={onToggleHaf}
+                  title="Horizontal Airflow (HAF) overhead stirring fans equalizing temperature across beds"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                    physics.climate.hafActive
+                      ? 'bg-light-primary text-light-on-primary'
+                      : 'text-light-on-surface-variant hover:text-light-on-surface'
+                  }`}
+                >
+                  HAF
+                </button>
+                <button
+                  type="button"
                   aria-pressed={physics.climate.foggerActive}
                   onClick={onToggleFogger}
-                  title="Cooling mist foggers"
-                  className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                  title="High-pressure evaporative cooling mist foggers"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                     physics.climate.foggerActive
                       ? 'bg-light-secondary text-light-on-secondary'
                       : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -452,8 +734,8 @@ export function ClassroomViewport({
                   type="button"
                   aria-pressed={physics.climate.growLightActive}
                   onClick={onToggleGrowLight}
-                  title="Supplemental LED grow lights"
-                  className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                  title="Full-spectrum horticultural LED bars"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                     physics.climate.growLightActive
                       ? 'bg-light-secondary text-light-on-secondary'
                       : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -461,9 +743,40 @@ export function ClassroomViewport({
                 >
                   Lights
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={physics.climate.co2DosingActive}
+                  onClick={onToggleCo2}
+                  title="CO2 canister enrichment toward 900 ppm when vents & fans are closed"
+                  className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                    physics.climate.co2DosingActive
+                      ? physics.climate.ventOpen || physics.climate.fansActive
+                        ? 'bg-light-secondary text-light-on-secondary'
+                        : 'bg-light-primary text-light-on-primary'
+                      : 'text-light-on-surface-variant hover:text-light-on-surface'
+                  }`}
+                >
+                  CO₂
+                </button>
               </div>
-            )}
-          </div>
+
+              <div className="flex flex-wrap items-center gap-3 font-mono text-mono-sm text-light-on-surface-variant">
+                <span>
+                  DLI <strong className="text-light-primary font-normal">{physics.climate.dliMolSqM}</strong> mol/m²d
+                </span>
+                <span>
+                  GDD <strong className="text-light-on-surface font-normal">{physics.gddAccum}</strong> °C·d
+                </span>
+                <span>
+                  Wind <strong className="text-light-on-surface font-normal">{physics.climate.windMs}</strong> m/s
+                  {physics.climate.rainMmHr > 0 ? ` · Rain ${physics.climate.rainMmHr} mm/h` : ''}
+                </span>
+                <span>
+                  Pad→Fan <strong className="text-light-on-surface font-normal">{physics.climate.padSideTempC}–{physics.climate.fanSideTempC}°C</strong>
+                </span>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <label className="flex items-center gap-3">
@@ -506,239 +819,96 @@ export function ClassroomViewport({
         </div>
       )}
 
-      {/* Generous Interactive 3D Canvas */}
-      <div
-        className={`relative w-full rounded-sm overflow-hidden border border-light-outline-variant bg-light-surface-container-low ${
-          isExpanded
-            ? 'h-[500px] sm:h-[640px] xl:h-[740px]'
-            : 'h-[420px] sm:h-[540px] xl:h-[620px]'
-        }`}
-      >
-        <div id="agri-3d-mount" ref={mountRef} className="w-full h-full" />
+      {/* Unobstructed Interactive 3D Canvas + Docked Camera Strip */}
+      <div className="flex flex-col rounded-sm overflow-hidden border border-light-outline-variant bg-light-surface-container-low">
+        <div
+          className={`relative w-full ${
+            isExpanded
+              ? 'h-[390px] sm:h-[500px] lg:h-[calc(100vh-250px)] min-h-[420px] max-h-[700px]'
+              : 'h-[330px] sm:h-[430px] lg:h-[calc(100vh-335px)] min-h-[370px] max-h-[550px]'
+          }`}
+        >
+          <div id="agri-3d-mount" ref={mountRef} className="w-full h-full" />
 
-        {webglError && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-light-surface-container-low p-6 text-center">
-            <span className="material-symbols-outlined text-headline-md text-light-primary">
-              view_in_ar
-            </span>
-            <p className="font-title text-title-md text-light-on-surface">
-              3D view unavailable in this browser
-            </p>
-            <p className="font-body text-body-md text-light-on-surface-variant max-w-md">
-              Live simulation data remains active. Root moisture is {physics.loamVwc}%.
-            </p>
-          </div>
-        )}
+          {webglError && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-light-surface-container-low p-6 text-center">
+              <span className="material-symbols-outlined text-headline-md text-light-primary">
+                view_in_ar
+              </span>
+              <p className="font-title text-title-md text-light-on-surface">
+                3D view unavailable in this browser
+              </p>
+              <p className="font-body text-body-md text-light-on-surface-variant max-w-md">
+                Live simulation data remains active. Root moisture is {physics.loamVwc}%.
+              </p>
+            </div>
+          )}
 
-        {/* Top-Right HUD & Theater Expand */}
-        <div className="absolute top-3 right-3 flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setHudVisible((prev) => !prev)}
-            title="Show or hide 3D overlay buttons (H)"
-            aria-label={hudVisible ? 'Hide 3D overlay controls' : 'Show 3D overlay controls'}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#111613]/92 border border-light-outline-variant hover:border-light-primary font-label text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-150 ease-out cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-body-md" aria-hidden="true">
-              {hudVisible ? 'visibility_off' : 'visibility'}
-            </span>
-            <span className="hidden sm:inline">{hudVisible ? 'Hide Overlay' : 'Show Overlay'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleExpand}
-            aria-label={isExpanded ? 'Exit full width view' : 'Expand 3D view'}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#111613]/92 border border-light-outline-variant hover:border-light-primary font-label text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-150 ease-out cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-body-md" aria-hidden="true">
-              {isExpanded ? 'close_fullscreen' : 'open_in_full'}
-            </span>
-            <span>{isExpanded ? 'Compact' : 'Expand'}</span>
-          </button>
+          {/* Contextual Desktop Floating Inspector (only shown when a probe or plant is selected) */}
+          {hudVisible && hasSelection && (
+            <div
+              className={`hidden sm:flex absolute top-3 left-3 w-72 p-3 rounded bg-[#111613]/94 border flex-col gap-2 ${
+                selectedSensor ? 'border-light-primary' : 'border-light-secondary'
+              }`}
+            >
+              {renderInspectorBody()}
+            </div>
+          )}
         </div>
 
-        {/* Top-Left Inspector (Only expanded when user selects a Probe or Plant) */}
-        {hudVisible && selectedSensor ? (
-          <div className="absolute top-3 left-3 w-64 sm:w-72 p-3 rounded bg-[#111613]/94 border border-light-primary flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-label text-label-md text-light-primary truncate">
-                {selectedSensor.label} · {selectedSensor.zone}
-              </span>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleFocusActive}
-                  title="Focus camera on sensor"
-                  className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-primary font-mono text-mono-sm text-light-on-surface cursor-pointer"
-                >
-                  Focus
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCloseSensor}
-                  aria-label="Close sensor details"
-                  className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-body-md">close</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between font-mono text-mono-sm tabular-nums">
-                <span className="text-light-on-surface-variant">Soil Moisture</span>
-                <span className="text-light-primary">{selectedSensor.moisturePct}%</span>
-              </div>
-              <svg viewBox="0 0 200 10" className="w-full h-2.5" aria-hidden="true">
-                <rect x="0" y="2" width="200" height="6" rx="2" fill="#26322B" />
-                <rect
-                  x="0"
-                  y="2"
-                  width={Math.max(4, Math.min(200, (selectedSensor.moisturePct / 50) * 200))}
-                  height="6"
-                  rx="2"
-                  fill="#5EEAD4"
-                />
-              </svg>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1 font-mono text-mono-sm tabular-nums text-light-on-surface">
-              <span>{selectedSensor.matricKpa} kPa</span>
-              <span>EC {selectedSensor.ecDsM}</span>
-              <span className="text-right">{selectedSensor.tempC}°C</span>
-            </div>
-
-            <div className="flex items-center gap-1 pt-2 border-t border-light-outline-variant">
-              {SENSOR_NODE_SPECS.map((spec) => (
-                <button
-                  key={spec.id}
-                  type="button"
-                  onClick={() => sceneRef.current?.selectSensorById(spec.id)}
-                  className={`flex-1 py-1 rounded-sm font-mono text-mono-sm transition-colors duration-150 cursor-pointer ${
-                    selectedSensor.id === spec.id
-                      ? 'bg-light-primary text-light-on-primary'
-                      : 'bg-light-surface-container-low text-light-on-surface-variant hover:text-light-on-surface'
-                  }`}
-                >
-                  {spec.id}
-                </button>
-              ))}
-            </div>
+        {/* Mobile-Docked Active Inspector (keeps mobile 3D view clear) */}
+        {hudVisible && hasSelection && (
+          <div
+            className={`sm:hidden p-3 bg-[#111613] border-t flex flex-col gap-2 ${
+              selectedSensor ? 'border-light-primary' : 'border-light-secondary'
+            }`}
+          >
+            {renderInspectorBody()}
           </div>
-        ) : hudVisible && selectedPlant ? (
-          <div className="absolute top-3 left-3 w-64 sm:w-72 p-3 rounded bg-[#111613]/94 border border-light-secondary flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-label text-label-md text-light-secondary truncate">
-                {selectedPlant.cropName} · Bed {selectedPlant.bedIndex}-{selectedPlant.slotIndex}
-              </span>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => sceneRef.current?.stepPlantSelection(-1)}
-                  aria-label="Previous plant"
-                  className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-secondary font-mono text-mono-sm text-light-on-surface cursor-pointer"
-                >
-                  ←
-                </button>
-                <button
-                  type="button"
-                  onClick={() => sceneRef.current?.stepPlantSelection(1)}
-                  aria-label="Next plant"
-                  className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-secondary font-mono text-mono-sm text-light-on-surface cursor-pointer"
-                >
-                  →
-                </button>
-                <button
-                  type="button"
-                  onClick={handleFocusActive}
-                  title="Focus camera on plant"
-                  className="px-1.5 py-0.5 rounded-sm bg-light-surface-container-low hover:text-light-secondary font-mono text-mono-sm text-light-on-surface cursor-pointer"
-                >
-                  Focus
-                </button>
-                <button
-                  type="button"
-                  onClick={handleClosePlant}
-                  aria-label="Close plant details"
-                  className="text-light-on-surface-variant hover:text-light-on-surface cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-body-md">close</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between font-mono text-mono-sm tabular-nums">
-                <span className="text-light-on-surface-variant">Leaf Activity</span>
-                <span className="text-light-secondary">
-                  {selectedPlant.stomatalConductanceMmol} mmol/m²s
-                </span>
-              </div>
-              <svg viewBox="0 0 200 10" className="w-full h-2.5" aria-hidden="true">
-                <rect x="0" y="2" width="200" height="6" rx="2" fill="#26322B" />
-                <rect
-                  x="0"
-                  y="2"
-                  width={Math.max(
-                    4,
-                    Math.min(200, (selectedPlant.stomatalConductanceMmol / 450) * 200),
-                  )}
-                  height="6"
-                  rx="2"
-                  fill="#FB923C"
-                />
-              </svg>
-            </div>
-
-            <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-mono-sm tabular-nums text-light-on-surface">
-              <span>Uptake: {selectedPlant.leafTranspirationGhr} g/h</span>
-              <span>Height: {selectedPlant.heightCm} cm</span>
-              <span>{selectedPlant.qualityMetricLabel}: {selectedPlant.qualityMetricValue}</span>
-              <span>Growth: {selectedPlant.growthPct}%</span>
-            </div>
-
-            <div className="flex items-center justify-between pt-2 border-t border-light-outline-variant font-mono text-mono-sm text-light-on-surface-variant tabular-nums">
-              <span>{selectedPlant.stageLabel}</span>
-              <span className="text-light-primary">{selectedPlant.turgorStatus}</span>
-            </div>
-          </div>
-        ) : (
-          hudVisible && (
-            <div className="absolute top-3 left-3 inline-flex items-center gap-1 p-1 rounded bg-[#111613]/92 border border-light-outline-variant">
-              {simState.showSensors && (
-                <button
-                  type="button"
-                  onClick={() => sceneRef.current?.selectSensorById('S-02')}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-sm font-label text-label-sm text-light-on-surface-variant hover:text-light-primary transition-colors duration-150 ease-out cursor-pointer whitespace-nowrap"
-                >
-                  <span className="material-symbols-outlined text-body-md" aria-hidden="true">
-                    sensors
-                  </span>
-                  <span>Inspect Sensor</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => sceneRef.current?.stepPlantSelection(1)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-sm font-label text-label-sm text-light-on-surface-variant hover:text-light-secondary transition-colors duration-150 ease-out cursor-pointer whitespace-nowrap"
-              >
-                <span className="material-symbols-outlined text-body-md" aria-hidden="true">
-                  eco
-                </span>
-                <span>Inspect Plant</span>
-              </button>
-            </div>
-          )
         )}
 
-        {/* Streamlined Bottom Camera Bar (no duplicate Play/Pause) */}
-        {hudVisible && (
-          <div
-            role="toolbar"
-            aria-label="Camera controls"
-            className="absolute bottom-3 left-1/2 -translate-x-1/2 max-w-[calc(100%-24px)] overflow-x-auto flex items-center gap-2 px-2.5 py-1 rounded bg-[#111613]/92 border border-light-outline-variant"
-          >
+        {/* Single-Row Docked Camera, Quick-Inspect & Overlay Bar */}
+        <div
+          role="toolbar"
+          aria-label="Camera and inspection controls"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-light-surface-container-lowest border-t border-light-outline-variant"
+        >
+          {/* Left: Quick Sensor/Plant Inspection Triggers */}
+          <div className="flex items-center gap-1.5">
+            {simState.showSensors && (
+              <button
+                type="button"
+                onClick={() => sceneRef.current?.selectSensorById('S-02')}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out cursor-pointer whitespace-nowrap shrink-0 ${
+                  selectedSensor
+                    ? 'bg-light-surface-variant text-light-primary'
+                    : 'bg-light-surface-container-low text-light-on-surface-variant hover:text-light-primary'
+                }`}
+              >
+                <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+                  sensors
+                </span>
+                <span>Inspect Sensor</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => sceneRef.current?.stepPlantSelection(1)}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out cursor-pointer whitespace-nowrap shrink-0 ${
+                selectedPlant
+                  ? 'bg-light-surface-variant text-light-secondary'
+                  : 'bg-light-surface-container-low text-light-on-surface-variant hover:text-light-secondary'
+              }`}
+            >
+              <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+                eco
+              </span>
+              <span>Inspect Plant</span>
+            </button>
+          </div>
+
+          {/* Center: Camera Presets + Zoom */}
+          <div className="flex items-center gap-1.5 overflow-x-auto max-w-full">
             <div role="group" aria-label="Camera angle" className="flex items-center gap-0.5 shrink-0">
               {CAMERA_PRESETS.map((preset) => {
                 const active = activeCamPreset === preset.id;
@@ -748,7 +918,7 @@ export function ClassroomViewport({
                     type="button"
                     aria-pressed={active}
                     onClick={() => handlePresetClick(preset.id)}
-                    className={`px-2.5 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out cursor-pointer ${
+                    className={`px-2 py-1 rounded-sm font-label text-label-sm transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                       active
                         ? 'bg-light-surface-variant text-light-primary'
                         : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -762,7 +932,7 @@ export function ClassroomViewport({
                 type="button"
                 onClick={handleFocusActive}
                 title={selectedPlant || selectedSensor ? 'Focus camera on selected object' : 'Center farm camera'}
-                className="px-2.5 py-1 rounded-sm font-label text-label-sm text-light-secondary hover:bg-light-surface-variant transition-colors duration-150 ease-out cursor-pointer"
+                className="px-2 py-1 rounded-sm font-label text-label-sm text-light-secondary hover:bg-light-surface-variant transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Focus
               </button>
@@ -794,17 +964,31 @@ export function ClassroomViewport({
                 id="reset-cam-btn"
                 aria-label="Reset camera"
                 onClick={handleReset}
-                className="px-2 py-1 rounded-sm font-label text-label-sm text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container cursor-pointer"
+                className="px-2 py-1 rounded-sm font-label text-label-sm text-light-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Reset
               </button>
             </div>
           </div>
-        )}
+
+          {/* Right: HUD Inspector Toggle */}
+          <button
+            type="button"
+            onClick={() => setHudVisible((prev) => !prev)}
+            title="Show or hide 3D inspector overlay (H)"
+            aria-label={hudVisible ? 'Hide inspector card' : 'Show inspector card'}
+            className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-sm font-label text-label-sm text-light-on-surface-variant hover:text-light-primary hover:bg-light-surface-container transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-body-md" aria-hidden="true">
+              {hudVisible ? 'visibility_off' : 'visibility'}
+            </span>
+            <span>{hudVisible ? 'Hide Card' : 'Show Card'}</span>
+          </button>
+        </div>
       </div>
 
-      {/* Plain-English Live Telemetry Summary Strip */}
-      <footer className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-light-outline-variant tabular-nums">
+      {/* Live Telemetry Summary Strip */}
+      <footer className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1.5 tabular-nums">
         <div className="flex flex-col gap-0.5">
           <span className="font-label text-label-sm text-light-on-surface-variant">
             {isNft ? 'Root Mat Moisture' : 'Root Moisture'}
@@ -860,17 +1044,87 @@ export function ClassroomViewport({
         </div>
       </footer>
 
-      {/* Subtle Context Hint */}
-      <div className="flex flex-wrap items-center justify-between gap-2 font-body text-label-sm text-light-on-surface-variant">
-        {!isNft && (simState.mode === 'soil' || simState.mode === 'moisture') ? (
-          <span>
-            Layers: 0–15 cm Topsoil · 15–36 cm Root Zone · 36–60 cm Subsoil · Cyan = Wetting Front · Amber = Drainage
-          </span>
-        ) : (
-          <span>Drag to rotate · Scroll to zoom · Click any plant or sensor to inspect</span>
-        )}
-        <span className="hidden sm:inline tabular-nums">
-          {formatSolarClock(physics.climate.solarHour)} · {physics.climate.solarWm2} W/m²
+      {/* Live Real-Time Action Instruction Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-light-outline-variant font-body text-label-sm tabular-nums">
+        {(() => {
+          if (physics.healthState === 'DRY STRESS') {
+            return (
+              <span className="text-accent">
+                Action: Moisture low ({physics.loamVwc}%) — set Watering to On or Auto now.
+              </span>
+            );
+          }
+          if (physics.rootOxygenPct < 55) {
+            return (
+              <span className="text-accent">
+                Action: Low root O₂ ({physics.rootOxygenPct}%) — pause watering so pore air recovers.
+              </span>
+            );
+          }
+          if (physics.healthState === 'OVER-SATURATED' || (!isNft && physics.drainageMmHr > 0.6)) {
+            return (
+              <span className="text-light-secondary">
+                Action: Draining {physics.drainageMmHr} mm/h ({physics.leachedNitrateG}g N lost) — switch Watering to Auto or lower flow.
+              </span>
+            );
+          }
+          if (physics.calciumStatus === 'Low Ca Flow') {
+            return (
+              <span className="text-light-secondary">
+                Action: Low Ca uptake (VPD {physics.climate.vpdKpa} kPa) — boost airflow to prevent tipburn or rot.
+              </span>
+            );
+          }
+          if (physics.climate.co2DosingActive && (physics.climate.ventOpen || physics.climate.fansActive)) {
+            return (
+              <span className="text-light-secondary">
+                Action: CO₂ dosing with vents/fans open ({physics.climate.co2Ppm} ppm) — close vents or switch to Auto.
+              </span>
+            );
+          }
+          if (physics.climate.vpdKpa > 1.5) {
+            return (
+              <span className="text-light-secondary">
+                Action: Air too dry ({physics.climate.vpdKpa} kPa VPD) — open Shade, Fans, or Mist under Time &amp; Climate.
+              </span>
+            );
+          }
+          if (physics.climate.condensationGhr >= 6 || physics.climate.rhPct >= 86 || physics.climate.vpdKpa < 0.45) {
+            return (
+              <span className="text-light-secondary">
+                Action: Glazing condensation ({physics.climate.condensationGhr} g/h · {physics.climate.rhPct}% RH) — open Vent, Fans, or HAF.
+              </span>
+            );
+          }
+          if (selectedSensor) {
+            return (
+              <span className="text-light-primary">
+                Inspecting {selectedSensor.id} ({selectedSensor.moisturePct}% · {selectedSensor.matricKpa} kPa · O₂ {physics.rootOxygenPct}%) — click Focus or switch S-01–S-03.
+              </span>
+            );
+          }
+          if (selectedPlant) {
+            return (
+              <span className="text-light-secondary">
+                Inspecting Bed {selectedPlant.bedIndex}-{selectedPlant.slotIndex} ({selectedPlant.turgorStatus} · Ca {physics.calciumStatus}) — use ← → to step plants or Focus.
+              </span>
+            );
+          }
+          if (!isNft && (simState.mode === 'soil' || simState.mode === 'moisture')) {
+            return (
+              <span className="text-light-on-surface-variant">
+                Cutaway 0–60 cm active (Cyan = wetting front · Amber = drainage · O₂ {physics.rootOxygenPct}%) — adjust Slice Depth or Soil.
+              </span>
+            );
+          }
+          return (
+            <span className="text-light-on-surface-variant">
+              Nominal ({physics.loamVwc}% VWC · Photo {physics.photosynthesisUmol} µmol/m²s · CO₂ {physics.climate.co2Ppm} ppm) — click any plant or sensor.
+            </span>
+          );
+        })()}
+        <span className="hidden sm:inline text-light-on-surface-variant tabular-nums">
+          {formatSolarClock(physics.climate.solarHour)} · {physics.climate.solarWm2} W/m² · DLI {physics.climate.dliMolSqM}
         </span>
       </div>
     </article>

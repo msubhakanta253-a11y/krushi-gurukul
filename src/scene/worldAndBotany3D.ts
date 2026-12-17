@@ -5,12 +5,14 @@ export interface SoilHeatmapUniforms {
   uSpread: { value: number };
   uModeHeatmap: { value: number };
   uWaterTable: { value: number };
+  uSalinity: { value: number };
   uTime: { value: number };
 }
 
 /**
  * Extends a soil horizon MeshStandardMaterial with a physical spatial moisture wetting-bulb
- * shader + scientific moisture heatmap isolines across the exposed 3D cutaway faces.
+ * shader, wavy pedological horizon transition shading, high-EC salt efflorescence, and
+ * scientific moisture heatmap isolines across the exposed 3D cutaway faces.
  */
 export function attachSoilHeatmapShader(
   mat: THREE.MeshStandardMaterial,
@@ -21,10 +23,11 @@ export function attachSoilHeatmapShader(
     uSpread: { value: 1.0 },
     uModeHeatmap: { value: 0.0 },
     uWaterTable: { value: 0.0 },
+    uSalinity: { value: 0.0 },
     uTime: { value: 0.0 },
   };
 
-  mat.customProgramCacheKey = () => `soil-heatmap-${horizonKey}-v1`;
+  mat.customProgramCacheKey = () => `soil-heatmap-pbr-${horizonKey}-v2`;
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
 
@@ -44,12 +47,18 @@ export function attachSoilHeatmapShader(
        uniform float uSpread;
        uniform float uModeHeatmap;
        uniform float uWaterTable;
+       uniform float uSalinity;
        uniform float uTime;
       ` +
       shader.fragmentShader.replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-         // Compute lateral distance to nearest drip row (x = +/-1.05, +/-2.25) & emitter (z spacing 0.74)
+         // Organic wavy pedological boundary perturbation across cutaway face
+         float wave = sin(vSoilWorldPos.x * 2.8 + vSoilWorldPos.z * 2.1) * 0.08 +
+                      cos(vSoilWorldPos.x * 5.7 - vSoilWorldPos.z * 4.3) * 0.04;
+         float ny = clamp(vSoilNormY + wave, 0.0, 1.0);
+
+         // Lateral distance to nearest drip row (x = +/-1.05, +/-2.25) & emitter (z spacing 0.74)
          float absX = abs(vSoilWorldPos.x);
          float distX = min(abs(absX - 1.05), abs(absX - 2.25));
          float zWrapped = abs(mod(vSoilWorldPos.z + 2.22, 0.74) - 0.37);
@@ -57,48 +66,256 @@ export function attachSoilHeatmapShader(
          float radial = length(vec2(distX / spreadNorm, zWrapped / (0.85 + 0.25 * spreadNorm)));
          float bulb = exp(-radial * radial * 4.4);
 
-         // Horizon-calibrated local moisture field
          float horizonBias = ${
            horizonKey === 'topsoil'
-             ? 'mix(0.75, 1.18, vSoilNormY)'
+             ? 'mix(0.76, 1.18, ny)'
              : horizonKey === 'loam'
-               ? 'mix(0.85, 1.12, bulb)'
-               : 'mix(0.72, 1.15, 1.0 - vSoilNormY)'
+               ? 'mix(0.84, 1.14, bulb)'
+               : 'mix(0.72, 1.16, 1.0 - ny)'
          };
          float localWet = clamp(uWet * (0.58 + 0.62 * bulb) * horizonBias, 0.0, 1.0);
 
          ${
            horizonKey === 'subsoil'
-             ? `float wtBand = smoothstep(uWaterTable + 0.14, max(0.0, uWaterTable - 0.04), vSoilNormY) * step(0.05, uWaterTable);
+             ? `float wtBand = smoothstep(uWaterTable + 0.14, max(0.0, uWaterTable - 0.04), ny) * step(0.05, uWaterTable);
                 localWet = max(localWet, wtBand * 0.96);`
              : ''
          }
 
          if (uModeHeatmap < 0.5) {
-           // Natural soil wetting-bulb darkening & slight sheen contrast
-           float wetDarken = mix(1.06, 0.56, localWet);
-           diffuseColor.rgb *= wetDarken;
+           // Physical wet soil albedo darkening + natural horizon boundary humus gradient
+           float wetDarken = mix(1.06, 0.52, localWet);
+           float horizonBlend = smoothstep(0.0, 0.18, ny) * smoothstep(1.0, 0.82, ny);
+           diffuseColor.rgb *= wetDarken * mix(0.88, 1.03, horizonBlend);
+
+           // High-EC mineral salt crusting on dry upper rim
+           ${
+             horizonKey === 'topsoil'
+               ? `float saltPattern = fract(sin(dot(floor(vSoilWorldPos.xz * 48.0), vec2(12.9898, 78.233))) * 43758.5453);
+                  float saltMask = step(0.72, saltPattern) * uSalinity * (1.0 - bulb) * smoothstep(0.65, 0.98, ny);
+                  diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.84, 0.82, 0.76), saltMask * 0.58);`
+               : ''
+           }
          } else {
-           // Scientific finite-element moisture heatmap (amber dry -> teal moist -> cyan saturated)
-           vec3 dryCol = vec3(0.74, 0.34, 0.10);
-           vec3 optCol = vec3(0.06, 0.58, 0.52);
-           vec3 satCol = vec3(0.22, 0.76, 0.96);
+           // Calibrated engineering finite-element moisture heatmap (amber dry -> teal moist -> cyan saturated)
+           vec3 dryCol = vec3(0.72, 0.36, 0.12);
+           vec3 optCol = vec3(0.07, 0.56, 0.50);
+           vec3 satCol = vec3(0.20, 0.72, 0.92);
            vec3 heatCol = localWet < 0.52
              ? mix(dryCol, optCol, localWet / 0.52)
              : mix(optCol, satCol, (localWet - 0.52) / 0.48);
 
-           // Animated capillary equipotential isoline contours
-           float contourPhase = fract(localWet * 5.0 - uTime * 0.18);
-           float isoline = smoothstep(0.07, 0.0, abs(contourPhase - 0.5));
-           heatCol += vec3(0.32, 0.92, 0.86) * isoline * (0.28 + 0.35 * localWet);
+           float contourPhase = fract(localWet * 5.0 - uTime * 0.14);
+           float isoline = smoothstep(0.06, 0.0, abs(contourPhase - 0.5));
+           heatCol += vec3(0.28, 0.86, 0.82) * isoline * (0.24 + 0.30 * localWet);
 
-           diffuseColor.rgb = mix(diffuseColor.rgb * 0.42, heatCol, 0.72);
+           diffuseColor.rgb = mix(diffuseColor.rgb * 0.46, heatCol, 0.70);
          }
         `,
       );
   };
 
   return uniforms;
+}
+
+export interface FoliageSubsurfaceUniforms {
+  uSunDir: { value: THREE.Vector3 };
+  uSubsurfaceStrength: { value: number };
+  uChlorosis: { value: number };
+}
+
+/**
+ * Extends foliage MeshPhysicalMaterials with realistic backlit chlorophyll subsurface
+ * forward-scattering and physiological chlorosis response under hypoxic or Ca-flow stress.
+ */
+export function attachFoliageSubsurfaceShader(
+  mat: THREE.MeshPhysicalMaterial,
+  variantKey: 'main' | 'crown' | 'lower',
+): FoliageSubsurfaceUniforms {
+  const uniforms: FoliageSubsurfaceUniforms = {
+    uSunDir: { value: new THREE.Vector3(0.45, 0.8, 0.4) },
+    uSubsurfaceStrength: { value: 0.75 },
+    uChlorosis: { value: 0.0 },
+  };
+
+  mat.customProgramCacheKey = () => `foliage-sss-pbr-${variantKey}-v1`;
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+
+    shader.vertexShader =
+      `varying vec3 vLeafWorldNormal;\n` +
+      shader.vertexShader.replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+         vLeafWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`,
+      );
+
+    shader.fragmentShader =
+      `varying vec3 vLeafWorldNormal;
+       uniform vec3 uSunDir;
+       uniform float uSubsurfaceStrength;
+       uniform float uChlorosis;
+      ` +
+      shader.fragmentShader
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           float chlorosisAmt = clamp(uChlorosis * ${variantKey === 'lower' ? '1.15' : variantKey === 'crown' ? '0.78' : '0.95'}, 0.0, 0.68);
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.60, 0.58, 0.24), chlorosisAmt);`,
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `{
+             float sunAlign = dot(normalize(vLeafWorldNormal), normalize(uSunDir));
+             float backScatter = pow(clamp(-sunAlign * 0.65 + 0.35, 0.0, 1.0), 1.65);
+             float rimWrap = pow(clamp(1.0 - abs(sunAlign), 0.0, 1.0), 1.8) * 0.35;
+             vec3 sssGlow = diffuseColor.rgb * vec3(0.56, 0.88, 0.28) * (backScatter + rimWrap) * uSubsurfaceStrength;
+             reflectedLight.directDiffuse += sssGlow;
+           }
+           #include <opaque_fragment>`,
+        );
+  };
+
+  return uniforms;
+}
+
+export interface BedWetUniforms {
+  uWet: { value: number };
+  uIrrig: { value: number };
+  uTime: { value: number };
+}
+
+export interface WindUniforms {
+  uTime: { value: number };
+  uWindFactor: { value: number };
+}
+
+/**
+ * Extends the raised-bed cocopeat MeshStandardMaterial with real-time localized dark/glistening
+ * wetting rings around every drip emitter (x = +/-1.05, +/-2.25; z pitch = 0.74m).
+ */
+export function attachBedWetRingShader(mat: THREE.MeshStandardMaterial): BedWetUniforms {
+  const uniforms: BedWetUniforms = {
+    uWet: { value: 0.45 },
+    uIrrig: { value: 0.0 },
+    uTime: { value: 0.0 },
+  };
+
+  mat.customProgramCacheKey = () => 'raised-bed-wet-rings-v1';
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
+
+    shader.vertexShader =
+      `varying vec3 vBedWorldPos;\n` +
+      shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vBedWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
+      );
+
+    shader.fragmentShader =
+      `varying vec3 vBedWorldPos;
+       uniform float uWet;
+       uniform float uIrrig;
+       uniform float uTime;
+      ` +
+      shader.fragmentShader
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           {
+             float absX = abs(vBedWorldPos.x);
+             float dx = min(abs(absX - 1.05), abs(absX - 2.25));
+             float dz = abs(mod(vBedWorldPos.z + 2.22, 0.74) - 0.37);
+             float wobble = sin(vBedWorldPos.x * 24.0 + vBedWorldPos.z * 19.0) * 0.014;
+             float rad = length(vec2(dx, dz)) + wobble;
+             float wetRadius = mix(0.08, 0.25, clamp(uWet, 0.0, 1.0)) + uIrrig * 0.04;
+             float wetRing = 1.0 - smoothstep(wetRadius * 0.32, wetRadius, rad);
+             float edgeBand = smoothstep(wetRadius * 0.68, wetRadius * 0.88, rad) *
+                              (1.0 - smoothstep(wetRadius * 0.88, wetRadius * 1.1, rad));
+             float topSurface = step(0.04, vBedWorldPos.y);
+             float darkFactor = mix(1.04, 0.40, wetRing * topSurface * (0.42 + 0.58 * uWet));
+             diffuseColor.rgb *= darkFactor;
+             diffuseColor.rgb *= (1.0 - edgeBand * topSurface * 0.14 * uWet);
+           }`,
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+           {
+             float absX = abs(vBedWorldPos.x);
+             float dx = min(abs(absX - 1.05), abs(absX - 2.25));
+             float dz = abs(mod(vBedWorldPos.z + 2.22, 0.74) - 0.37);
+             float wobble = sin(vBedWorldPos.x * 24.0 + vBedWorldPos.z * 19.0) * 0.014;
+             float rad = length(vec2(dx, dz)) + wobble;
+             float wetRadius = mix(0.08, 0.25, clamp(uWet, 0.0, 1.0)) + uIrrig * 0.04;
+             float wetRing = 1.0 - smoothstep(wetRadius * 0.32, wetRadius, rad);
+             float pulse = 1.0 + 0.08 * sin(uTime * 2.5 - rad * 18.0) * uIrrig;
+             float wetGloss = clamp(wetRing * step(0.04, vBedWorldPos.y) * (0.32 * uWet + 0.52 * uIrrig) * pulse, 0.0, 0.88);
+             roughnessFactor = mix(roughnessFactor, 0.16, wetGloss);
+           }`,
+        );
+  };
+
+  return uniforms;
+}
+
+/**
+ * Generates tensioned UV polyfilm roof slope geometry with gentle natural inter-bay pillowing
+ * between structural arch trusses while remaining flush across purlins & arch hoops.
+ */
+export function createPillowRoofSlopeGeometry(
+  sideSign: -1 | 1,
+  pw: number,
+  ph: number,
+  ridge: number,
+  pd: number,
+): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(sideSign * pw, ph, 0),
+    new THREE.Vector3(sideSign * pw * 0.64, ph + 0.56, 0),
+    new THREE.Vector3(sideSign * 0.28, ridge - 0.08, 0),
+  ]);
+  const crossPts = curve.getPoints(14);
+  const zSegs = 24;
+  const cols = crossPts.length;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let zi = 0; zi <= zSegs; zi++) {
+    const v = zi / zSegs;
+    const z = -pd + v * pd * 2;
+    // 3 roof bays span [-1, -0.33], [-0.33, 0.33], [0.33, 1] in normalized Z
+    const normBay = ((v * 3) % 1 + 1) % 1;
+    const zPillow = Math.sin(normBay * Math.PI);
+
+    for (let xi = 0; xi < cols; xi++) {
+      const u = xi / (cols - 1);
+      const uArchEnv = Math.sin(u * Math.PI);
+      const sag = zPillow * uArchEnv * 0.026;
+      const pt = crossPts[xi];
+      positions.push(pt.x, pt.y - sag, z);
+      uvs.push(u, v);
+    }
+  }
+
+  for (let zi = 0; zi < zSegs; zi++) {
+    for (let xi = 0; xi < cols - 1; xi++) {
+      const a = zi * cols + xi;
+      const b = a + 1;
+      const c = a + cols;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
 }
 
 export interface ProbeOledHandle {
@@ -117,7 +334,7 @@ export interface ProbeOledHandle {
 }
 
 /**
- * Builds a crisp mini OLED readout screen mounted on a 3D soil sensor probe head.
+ * Builds a crisp field OLED readout mounted on commercial SDI-12 soil probe housing.
  */
 export function createProbeOledDisplay(
   geometry: THREE.PlaneGeometry,
@@ -148,7 +365,7 @@ export function createProbeOledDisplay(
       if (key === handle.lastKey) return;
       handle.lastKey = key;
 
-      ctx.fillStyle = isSelected ? '#0b2924' : '#0b1411';
+      ctx.fillStyle = isSelected ? '#0b2621' : '#0b1411';
       ctx.fillRect(0, 0, 256, 128);
 
       ctx.strokeStyle = isSelected ? '#5eead4' : '#2dd4bf';
@@ -156,13 +373,13 @@ export function createProbeOledDisplay(
       ctx.strokeRect(3, 3, 250, 122);
 
       ctx.fillStyle = '#94a3b8';
-      ctx.font = 'bold 24px "Source Code Pro", monospace';
+      ctx.font = 'bold 23px "Source Code Pro", monospace';
       ctx.textAlign = 'left';
-      ctx.fillText(`${id} · ${depthCm}cm`, 16, 34);
+      ctx.fillText(`${id} · ${depthCm}cm`, 16, 33);
 
       ctx.fillStyle = '#5eead4';
       ctx.font = 'bold 42px "Source Code Pro", monospace';
-      ctx.fillText(`${vwcPct.toFixed(1)}%`, 16, 82);
+      ctx.fillText(`${vwcPct.toFixed(1)}%`, 16, 81);
 
       ctx.fillStyle = '#fb923c';
       ctx.font = 'bold 22px "Source Code Pro", monospace';
@@ -176,10 +393,90 @@ export function createProbeOledDisplay(
 }
 
 /**
+ * Generates serrated Solanum lycopersicum (tomato) leaflet geometry with midrib arch and marginal teeth.
+ */
+export function createSerratedTomatoLeafGeometry(
+  width: number,
+  length: number,
+  arch = 0.022,
+  cup = 0.01,
+): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  const steps = 10;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const envelope = Math.sin(t * Math.PI) * Math.pow(1 - t * 0.45, 0.55);
+    const tooth = i < steps && i % 2 === 1 ? 1.18 : 0.88;
+    shape.lineTo(width * 0.52 * envelope * tooth, length * t);
+  }
+  for (let i = steps - 1; i >= 1; i--) {
+    const t = i / steps;
+    const envelope = Math.sin(t * Math.PI) * Math.pow(1 - t * 0.45, 0.55);
+    const tooth = i % 2 === 1 ? 1.18 : 0.88;
+    shape.lineTo(-width * 0.52 * envelope * tooth, length * t);
+  }
+  shape.closePath();
+
+  const geo = new THREE.ShapeGeometry(shape, 2);
+  geo.rotateX(-Math.PI / 2);
+
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    const t = Math.min(1, Math.max(0, -z / Math.max(0.001, length)));
+    const wNorm = Math.min(1, Math.abs(x) / Math.max(0.001, width * 0.5));
+    const y = Math.sin(t * Math.PI) * arch - t * t * arch * 0.92 + wNorm * wNorm * cup;
+    pos.setY(i, y);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Generates an organically curved indeterminate tomato main stem with gentle sinusoidal climb.
+ */
+export function createOrganicStemGeometry(height: number, bendScale: number): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0.011 * bendScale, height * 0.25, -0.007 * bendScale),
+    new THREE.Vector3(-0.009 * bendScale, height * 0.54, 0.01 * bendScale),
+    new THREE.Vector3(0.008 * bendScale, height * 0.8, -0.006 * bendScale),
+    new THREE.Vector3(0, height, 0),
+  ]);
+  const geo = new THREE.TubeGeometry(curve, 14, 0.0125, 7, false);
+  // Subtle natural stem taper from crown to apical tip
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    const t = Math.min(1, Math.max(0, y / Math.max(0.01, height)));
+    const taper = 1.15 - t * 0.45;
+    pos.setX(i, pos.getX(i) * taper);
+    pos.setZ(i, pos.getZ(i) * taper);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Generates a curved tomato fruit truss peduncle branch arcing naturally under fruit weight.
+ */
+export function createTrussPeduncleGeometry(): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0.035, 0.012, 0.01),
+    new THREE.Vector3(0.072, -0.012, 0.022),
+    new THREE.Vector3(0.105, -0.045, 0.028),
+  ]);
+  return new THREE.TubeGeometry(curve, 10, 0.0042, 6, false);
+}
+
+/**
  * Generates an heirloom-ribbed tomato fruit geometry (with subtle 5-lobe longitudinal ridges).
  */
 export function createRibbedTomatoGeometry(): THREE.BufferGeometry {
-  const geo = new THREE.SphereGeometry(0.025, 16, 12);
+  const geo = new THREE.SphereGeometry(0.026, 16, 12);
   const pos = geo.attributes.position;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
@@ -201,7 +498,7 @@ export function createStarCalyxGeometry(): THREE.BufferGeometry {
   const points = 5;
   for (let i = 0; i < points * 2; i++) {
     const ang = (i / (points * 2)) * Math.PI * 2;
-    const r = i % 2 === 0 ? 0.015 : 0.0055;
+    const r = i % 2 === 0 ? 0.016 : 0.0055;
     const px = Math.cos(ang) * r;
     const py = Math.sin(ang) * r;
     if (i === 0) shape.moveTo(px, py);
@@ -214,7 +511,7 @@ export function createStarCalyxGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Generates a 4-lobed bell pepper geometry tapering nicely toward the blossom end.
+ * Generates a 4-lobed bell pepper geometry tapering naturally toward the blossom end.
  */
 export function createLobedPepperGeometry(): THREE.BufferGeometry {
   const geo = new THREE.CylinderGeometry(0.023, 0.015, 0.062, 16, 4);
@@ -249,18 +546,16 @@ export function buildPollinatorBees(
   disposables: Array<{ dispose: () => void }>,
 ): { group: THREE.Group; bees: PollinatorBee[] } {
   const group = new THREE.Group();
-  const bodyGeo = new THREE.SphereGeometry(0.013, 8, 8);
+  const bodyGeo = new THREE.SphereGeometry(0.012, 8, 8);
   bodyGeo.scale(0.85, 0.85, 1.45);
-  const stripeGeo = new THREE.CylinderGeometry(0.0115, 0.0115, 0.01, 8);
+  const stripeGeo = new THREE.CylinderGeometry(0.0105, 0.0105, 0.009, 8);
   stripeGeo.rotateX(Math.PI / 2);
-  const wingGeo = new THREE.PlaneGeometry(0.02, 0.011);
-  wingGeo.translate(0.01, 0, 0);
+  const wingGeo = new THREE.PlaneGeometry(0.018, 0.01);
+  wingGeo.translate(0.009, 0, 0);
 
   const yellowMat = new THREE.MeshStandardMaterial({
-    color: 0xfacc15,
-    emissive: 0x713f12,
-    emissiveIntensity: 0.2,
-    roughness: 0.45,
+    color: 0xeab308,
+    roughness: 0.55,
   });
   const blackMat = new THREE.MeshStandardMaterial({
     color: 0x18181b,
@@ -269,7 +564,7 @@ export function buildPollinatorBees(
   const wingMat = new THREE.MeshBasicMaterial({
     color: 0xf8fafc,
     transparent: true,
-    opacity: 0.62,
+    opacity: 0.55,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
@@ -284,12 +579,12 @@ export function buildPollinatorBees(
       const stripe = new THREE.Mesh(stripeGeo, blackMat);
       const head = new THREE.Mesh(bodyGeo, blackMat);
       head.scale.setScalar(0.55);
-      head.position.z = 0.016;
+      head.position.z = 0.015;
 
       const wingL = new THREE.Mesh(wingGeo, wingMat);
-      wingL.position.set(0.004, 0.01, 0);
+      wingL.position.set(0.004, 0.009, 0);
       const wingR = new THREE.Mesh(wingGeo, wingMat);
-      wingR.position.set(-0.004, 0.01, 0);
+      wingR.position.set(-0.004, 0.009, 0);
       wingR.rotation.y = Math.PI;
 
       beeGroup.add(body, stripe, head, wingL, wingR);
@@ -301,10 +596,10 @@ export function buildPollinatorBees(
         wingR,
         centerX: bx,
         centerZ: zAnchors[(bIdx + k) % zAnchors.length],
-        baseY: 0.42 + k * 0.14,
+        baseY: 0.45 + k * 0.16,
         radius: 0.22 + (idx % 3) * 0.06,
         phase: idx * 1.17,
-        speed: 1.3 + (idx % 3) * 0.25,
+        speed: 1.25 + (idx % 3) * 0.22,
       });
       idx++;
     }
@@ -342,25 +637,25 @@ export function buildFluxArrowsRig(
   disposables: Array<{ dispose: () => void }>,
 ): FluxArrowsRig {
   const root = new THREE.Group();
-  const shaftGeo = new THREE.CylinderGeometry(0.011, 0.011, 0.17, 8);
-  const headGeo = new THREE.ConeGeometry(0.028, 0.065, 10);
+  const shaftGeo = new THREE.CylinderGeometry(0.01, 0.01, 0.16, 8);
+  const headGeo = new THREE.ConeGeometry(0.025, 0.06, 10);
 
   const makeArrow = (mat: THREE.Material) => {
     const g = new THREE.Group();
     const shaft = new THREE.Mesh(shaftGeo, mat);
     shaft.position.y = -0.02;
     const head = new THREE.Mesh(headGeo, mat);
-    head.position.y = 0.095;
+    head.position.y = 0.09;
     g.add(shaft, head);
     return g;
   };
 
-  // 1. Transpiration Up-Arrows above canopy (ETc)
+  // 1. Transpiration Up-Arrows (shown cleanly during moisture/soil diagnostics)
   const transpirationGroup = new THREE.Group();
   const transpirationMat = new THREE.MeshBasicMaterial({
     color: 0x5eead4,
     transparent: true,
-    opacity: 0.56,
+    opacity: 0.48,
     depthWrite: false,
   });
   const transpirationArrows: FluxArrowItem[] = [];
@@ -384,7 +679,7 @@ export function buildFluxArrowsRig(
   const infiltrationMat = new THREE.MeshBasicMaterial({
     color: 0x38bdf8,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.68,
     depthWrite: false,
   });
   const infiltrationArrows: FluxArrowItem[] = [];
@@ -402,12 +697,12 @@ export function buildFluxArrowsRig(
     });
   });
 
-  // 3. Subsurface French Drain Outflow Arrows (+Z emerging from drain pipe ends)
+  // 3. Subsurface French Drain Outflow Arrows
   const drainageGroup = new THREE.Group();
   const drainageMat = new THREE.MeshBasicMaterial({
     color: 0xfb923c,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.72,
     depthWrite: false,
   });
   const drainageArrows: FluxArrowItem[] = [];
@@ -449,6 +744,137 @@ export function buildFluxArrowsRig(
   };
 }
 
+/**
+ * Generates realistic multi-branched irregular shelterbelt windbreak trees (no geometric spheres)
+ * packed into two InstancedMeshes (wood trunks/limbs + layered organic leaf boughs).
+ */
+export function buildRealisticTreesInstanced(
+  treeCoords: ReadonlyArray<readonly [number, number, number]>,
+  disposables: Array<{ dispose: () => void }>,
+): { group: THREE.Group; windUniform: WindUniforms } {
+  const group = new THREE.Group();
+  const windUniform: WindUniforms = { uTime: { value: 0 }, uWindFactor: { value: 1.0 } };
+
+  // Tapered bark limb segment pivoted at bottom (0 -> 1)
+  const limbGeo = new THREE.CylinderGeometry(0.038, 0.085, 1.0, 7);
+  limbGeo.translate(0, 0.5, 0);
+  const barkMat = new THREE.MeshStandardMaterial({
+    color: 0x4b382a,
+    roughness: 0.94,
+    metalness: 0.02,
+  });
+
+  // Irregular ruffled bough cluster (displaced icosahedron)
+  const boughGeo = new THREE.IcosahedronGeometry(0.42, 1);
+  const bPos = boughGeo.attributes.position;
+  for (let i = 0; i < bPos.count; i++) {
+    const x = bPos.getX(i);
+    const y = bPos.getY(i);
+    const z = bPos.getZ(i);
+    const n = 1.0 + 0.22 * Math.sin(x * 7.2 + y * 5.4) + 0.16 * Math.cos(z * 6.8 - y * 4.1);
+    bPos.setXYZ(i, x * n * 1.15, y * n * 0.78, z * n * 1.15);
+  }
+  boughGeo.computeVertexNormals();
+
+  const foliageMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.86,
+    metalness: 0.02,
+  });
+  foliageMat.customProgramCacheKey = () => 'tree-wind-sway-v2';
+  foliageMat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, windUniform);
+    shader.vertexShader =
+      `uniform float uTime;\nuniform float uWindFactor;\n` +
+      shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vec4 tInstWp = vec4(transformed, 1.0);
+         #ifdef USE_INSTANCING
+           tInstWp = instanceMatrix * tInstWp;
+         #endif
+         float swayAmt = max(0.0, position.y + 0.35);
+         float windSpeed = 1.0 + (uWindFactor - 1.0) * 0.65;
+         float tPhase = uTime * 1.35 * windSpeed + tInstWp.x * 0.65 + tInstWp.z * 0.55;
+         transformed.x += sin(tPhase) * 0.042 * uWindFactor * swayAmt;
+         transformed.z += cos(tPhase * 0.84) * 0.03 * uWindFactor * swayAmt;`,
+      );
+  };
+
+  // Per tree: 1 main trunk + 3 structural limbs = 4 limb instances; 6 irregular bough puffs
+  const limbsPerTree = 4;
+  const puffsPerTree = 6;
+  const limbsMesh = new THREE.InstancedMesh(limbGeo, barkMat, treeCoords.length * limbsPerTree);
+  const canopyMesh = new THREE.InstancedMesh(boughGeo, foliageMat, treeCoords.length * puffsPerTree);
+  limbsMesh.castShadow = true;
+  limbsMesh.receiveShadow = true;
+  canopyMesh.castShadow = true;
+  canopyMesh.receiveShadow = true;
+
+  const dummy = new THREE.Object3D();
+  const col = new THREE.Color();
+  let lIdx = 0;
+  let cIdx = 0;
+
+  treeCoords.forEach(([tx, tz, sc], idx) => {
+    const yaw = idx * 1.37;
+    // Main trunk
+    dummy.position.set(tx, -1.24, tz);
+    dummy.rotation.set((idx % 2 === 0 ? 1 : -1) * 0.04, yaw, 0.03);
+    dummy.scale.set(sc * 1.25, sc * 1.25, sc * 1.25);
+    dummy.updateMatrix();
+    limbsMesh.setMatrixAt(lIdx++, dummy.matrix);
+
+    // 3 angled secondary branches
+    for (let b = 0; b < 3; b++) {
+      const ba = yaw + (b / 3) * Math.PI * 2;
+      dummy.position.set(tx, -1.24 + sc * 0.78, tz);
+      dummy.rotation.set(Math.sin(ba) * 0.56, ba, -Math.cos(ba) * 0.56);
+      dummy.scale.set(sc * 0.62, sc * 0.82, sc * 0.62);
+      dummy.updateMatrix();
+      limbsMesh.setMatrixAt(lIdx++, dummy.matrix);
+    }
+
+    // 6 asymmetrical layered canopy boughs
+    const puffOffsets: Array<[number, number, number, number]> = [
+      [0, 1.75, 0, 1.05],
+      [0.38, 1.48, 0.22, 0.84],
+      [-0.36, 1.45, -0.25, 0.88],
+      [0.18, 1.56, -0.38, 0.78],
+      [-0.24, 1.62, 0.34, 0.82],
+      [0.05, 1.98, -0.06, 0.72],
+    ];
+    puffOffsets.forEach(([ox, oy, oz, pScale], pIdx) => {
+      const cosY = Math.cos(yaw);
+      const sinY = Math.sin(yaw);
+      const rx = ox * cosY - oz * sinY;
+      const rz = ox * sinY + oz * cosY;
+      dummy.position.set(tx + rx * sc, -1.24 + oy * sc, tz + rz * sc);
+      dummy.rotation.set(pIdx * 0.6, yaw + pIdx * 0.9, 0.15);
+      dummy.scale.setScalar(sc * pScale);
+      dummy.updateMatrix();
+      canopyMesh.setMatrixAt(cIdx, dummy.matrix);
+      col.setHSL(
+        0.28 + ((idx + pIdx) % 4) * 0.02,
+        0.34 + (pIdx % 2) * 0.06,
+        0.19 + (pIdx % 3) * 0.045,
+      );
+      canopyMesh.setColorAt(cIdx, col);
+      cIdx++;
+    });
+  });
+
+  limbsMesh.instanceMatrix.needsUpdate = true;
+  canopyMesh.instanceMatrix.needsUpdate = true;
+  if (canopyMesh.instanceColor) canopyMesh.instanceColor.needsUpdate = true;
+  limbsMesh.computeBoundingSphere();
+  canopyMesh.computeBoundingSphere();
+
+  group.add(limbsMesh, canopyMesh);
+  disposables.push(limbGeo, barkMat, boughGeo, foliageMat);
+  return { group, windUniform };
+}
+
 function createResearchFarmGroundTexture(anisotropy: number): THREE.CanvasTexture {
   const size = 1024;
   const c = document.createElement('canvas');
@@ -456,8 +882,8 @@ function createResearchFarmGroundTexture(anisotropy: number): THREE.CanvasTextur
   c.height = size;
   const ctx = c.getContext('2d')!;
 
-  // Base fertile meadow valley grass
-  ctx.fillStyle = '#18261e';
+  // Natural Mediterranean/subtropical agricultural valley grass & field loam
+  ctx.fillStyle = '#243124';
   ctx.fillRect(0, 0, size, size);
 
   let seed = 9182;
@@ -466,26 +892,24 @@ function createResearchFarmGroundTexture(anisotropy: number): THREE.CanvasTextur
     return (seed - 1) / 2147483646;
   };
 
-  // Subtle organic turf & field blotches
-  for (let i = 0; i < 420; i++) {
-    ctx.fillStyle = rand() > 0.5 ? '#1f3126' : '#131f18';
-    ctx.globalAlpha = 0.28 + rand() * 0.25;
+  for (let i = 0; i < 650; i++) {
+    ctx.fillStyle = rand() > 0.5 ? '#2d3b29' : '#1b261c';
+    ctx.globalAlpha = 0.3 + rand() * 0.25;
     ctx.beginPath();
-    ctx.arc(rand() * size, rand() * size, 12 + rand() * 38, 0, Math.PI * 2);
+    ctx.arc(rand() * size, rand() * size, 10 + rand() * 34, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
 
-  // Exterior cultivated trial plots (left, right, and far rear zones in UV space)
+  // Exterior cultivated trial plots (left, right, and rear plots)
   const drawTrialPlot = (x: number, y: number, w: number, h: number) => {
-    ctx.fillStyle = '#241b15';
+    ctx.fillStyle = '#332419';
     ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = '#34271e';
+    ctx.strokeStyle = '#473324';
     ctx.lineWidth = 4;
     ctx.strokeRect(x, y, w, h);
-    // Furrow rows inside trial plot
     for (let fy = y + 12; fy < y + h - 8; fy += 18) {
-      ctx.fillStyle = '#33251b';
+      ctx.fillStyle = '#443123';
       ctx.fillRect(x + 8, fy, w - 16, 7);
     }
   };
@@ -494,24 +918,23 @@ function createResearchFarmGroundTexture(anisotropy: number): THREE.CanvasTextur
   drawTrialPlot(90, 620, 220, 240);
   drawTrialPlot(714, 620, 220, 240);
 
-  // Gravel farm access road running along front/side station perimeter
-  ctx.fillStyle = '#2b302c';
+  // Crushed limestone farm service access road
+  ctx.fillStyle = '#4a4d47';
   ctx.fillRect(0, 770, size, 88);
-  ctx.fillStyle = '#252926';
+  ctx.fillStyle = '#3f423d';
   ctx.fillRect(468, 560, 88, 220);
 
-  // Pebble texture on gravel road
-  for (let i = 0; i < 1600; i++) {
-    ctx.fillStyle = rand() > 0.5 ? '#444c46' : '#1d211f';
-    ctx.globalAlpha = 0.4;
+  for (let i = 0; i < 2200; i++) {
+    ctx.fillStyle = rand() > 0.5 ? '#666b63' : '#2f322e';
+    ctx.globalAlpha = 0.42;
     ctx.fillRect(rand() * size, 770 + rand() * 88, 2 + rand() * 3, 2 + rand() * 3);
   }
   ctx.globalAlpha = 1;
 
-  // Concrete research pit apron centered under cutaway slab
-  ctx.fillStyle = '#222b26';
+  // Concrete research trench apron centered beneath cutaway slab
+  ctx.fillStyle = '#373e39';
   ctx.fillRect(390, 410, 244, 204);
-  ctx.strokeStyle = '#3e5248';
+  ctx.strokeStyle = '#57625a';
   ctx.lineWidth = 4;
   ctx.strokeRect(390, 410, 244, 204);
 
@@ -530,20 +953,20 @@ export function buildFarmLandscape(
   slabW: number,
   slabD: number,
   disposables: Array<{ dispose: () => void }>,
-): { group: THREE.Group; soilGroundMat: THREE.MeshStandardMaterial } {
+): { group: THREE.Group; soilGroundMat: THREE.MeshStandardMaterial; windUniform: WindUniforms } {
   const group = new THREE.Group();
   const groundTex = createResearchFarmGroundTexture(anisotropy);
+  const windUniform: WindUniforms = { uTime: { value: 0 }, uWindFactor: { value: 1.0 } };
 
-  const terrainGeo = new THREE.PlaneGeometry(52, 52, 24, 24);
-  // Subtle outer valley berm elevation starting smoothly beyond radius 11m
+  const terrainGeo = new THREE.PlaneGeometry(54, 54, 26, 26);
   const tPos = terrainGeo.attributes.position;
   for (let i = 0; i < tPos.count; i++) {
     const vx = tPos.getX(i);
     const vy = tPos.getY(i);
     const r = Math.hypot(vx, vy);
     if (r > 11.0) {
-      const lift = Math.min(1.6, Math.pow((r - 11.0) / 14.0, 1.4) * 1.45);
-      const undulation = Math.sin(vx * 0.35) * Math.cos(vy * 0.32) * 0.24;
+      const lift = Math.min(1.8, Math.pow((r - 11.0) / 14.0, 1.35) * 1.65);
+      const undulation = Math.sin(vx * 0.35) * Math.cos(vy * 0.32) * 0.28;
       tPos.setZ(i, lift + undulation);
     }
   }
@@ -552,7 +975,7 @@ export function buildFarmLandscape(
   const soilGroundMat = new THREE.MeshStandardMaterial({
     map: groundTex,
     roughness: 0.94,
-    metalness: 0.04,
+    metalness: 0.03,
   });
   const terrainMesh = new THREE.Mesh(terrainGeo, soilGroundMat);
   terrainMesh.rotation.x = -Math.PI / 2;
@@ -560,25 +983,37 @@ export function buildFarmLandscape(
   terrainMesh.receiveShadow = true;
   group.add(terrainMesh);
 
+  // Crushed gravel drainage apron bordering the cutaway pedestal at y = -1.232
+  const gravelApronGeo = new THREE.BoxGeometry(slabW + 1.3, 0.025, slabD + 1.3);
+  const gravelApronMat = new THREE.MeshStandardMaterial({
+    color: 0x3b403c,
+    roughness: 0.96,
+    metalness: 0.04,
+  });
+  const gravelApron = new THREE.Mesh(gravelApronGeo, gravelApronMat);
+  gravelApron.position.set(0, -1.23, 0);
+  gravelApron.receiveShadow = true;
+  group.add(gravelApron);
+
   // Concrete pedestal plinth directly beneath the cutaway soil block
   const padGeo = new THREE.BoxGeometry(slabW + 0.56, 0.08, slabD + 0.56);
   const padMat = new THREE.MeshStandardMaterial({
-    color: 0x26312b,
-    roughness: 0.85,
-    metalness: 0.08,
+    color: 0x3b423d,
+    roughness: 0.88,
+    metalness: 0.05,
   });
   const padMesh = new THREE.Mesh(padGeo, padMat);
   padMesh.position.set(0, -1.2, 0);
   padMesh.receiveShadow = true;
   group.add(padMesh);
 
-  // Exterior perimeter post-and-rail wooden station fence (radius ~9.8m)
+  // Exterior weathered timber post-and-rail station fence (radius ~9.8m)
   const postGeo = new THREE.CylinderGeometry(0.055, 0.065, 0.78, 6);
   postGeo.translate(0, 0.39, 0);
   const railGeo = new THREE.BoxGeometry(2.4, 0.05, 0.04);
   const woodMat = new THREE.MeshStandardMaterial({
-    color: 0x5c4330,
-    roughness: 0.9,
+    color: 0x6b513b,
+    roughness: 0.92,
     metalness: 0.02,
   });
 
@@ -588,7 +1023,7 @@ export function buildFarmLandscape(
   for (let i = 0; i < postsPerSide; i++) {
     const t = -fenceR + (i / (postsPerSide - 1)) * fenceR * 2;
     fencePositions.push([t, -fenceR, 0]);
-    if (Math.abs(t) > 1.5) fencePositions.push([t, fenceR, 0]); // leave front driveway gate open
+    if (Math.abs(t) > 1.5) fencePositions.push([t, fenceR, 0]);
     fencePositions.push([-fenceR, t, Math.PI / 2]);
     fencePositions.push([fenceR, t, Math.PI / 2]);
   }
@@ -630,12 +1065,13 @@ export function buildFarmLandscape(
   fenceRails.computeBoundingSphere();
   group.add(fenceRails);
 
-  // Low-poly exterior crop tufts seeded inside the 4 outer trial plots
-  const tuftGeo = new THREE.ConeGeometry(0.14, 0.24, 6);
-  tuftGeo.translate(0, 0.12, 0);
+  // Exterior trial field leafy crop tufts seeded inside the 4 outer plots
+  const tuftGeo = new THREE.IcosahedronGeometry(0.16, 0);
+  tuftGeo.scale(1.2, 0.72, 1.2);
+  tuftGeo.translate(0, 0.11, 0);
   const tuftMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.78,
+    roughness: 0.85,
   });
   const plotCenters: Array<[number, number]> = [
     [-7.6, -7.2],
@@ -651,12 +1087,12 @@ export function buildFarmLandscape(
     for (let r = 0; r < 4; r++) {
       for (let c = 0; c < 4; c++) {
         dummy.position.set(cx + (c - 1.5) * 0.9, -1.24, cz + (r - 1.5) * 0.95);
-        dummy.rotation.set(0, (r + c) * 0.6, 0);
-        const s = 0.85 + ((r * 3 + c) % 4) * 0.12;
+        dummy.rotation.set(0, (r + c) * 0.8, 0);
+        const s = 0.82 + ((r * 3 + c) % 4) * 0.14;
         dummy.scale.set(s, s, s);
         dummy.updateMatrix();
         tufts.setMatrixAt(tIdx, dummy.matrix);
-        col.setHSL(0.38 + ((r + c) % 3) * 0.02, 0.44, 0.24 + (r % 2) * 0.04);
+        col.setHSL(0.32 + ((r + c) % 3) * 0.025, 0.38, 0.22 + (r % 2) * 0.04);
         tufts.setColorAt(tIdx, col);
         tIdx++;
       }
@@ -667,10 +1103,110 @@ export function buildFarmLandscape(
   tufts.computeBoundingSphere();
   group.add(tufts);
 
+  // GPU Wind-Swaying Instanced Grass Clumps around fence line, field perimeter & gravel apron
+  const grassBladeGeo = new THREE.PlaneGeometry(0.055, 0.26, 1, 3);
+  grassBladeGeo.translate(0, 0.13, 0);
+  const gPos = grassBladeGeo.attributes.position;
+  for (let i = 0; i < gPos.count; i++) {
+    const gy = gPos.getY(i);
+    const t = gy / 0.26;
+    gPos.setX(i, gPos.getX(i) * (1.0 - t * 0.82));
+    gPos.setZ(i, Math.pow(t, 2) * 0.065);
+  }
+  grassBladeGeo.computeVertexNormals();
+
+  const grassMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.78,
+    metalness: 0.02,
+    side: THREE.DoubleSide,
+  });
+  grassMat.customProgramCacheKey = () => 'grass-wind-sway-v2';
+  grassMat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, windUniform);
+    shader.vertexShader =
+      `uniform float uTime;\nuniform float uWindFactor;\n` +
+      shader.vertexShader.replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vec4 gInstWp = vec4(transformed, 1.0);
+         #ifdef USE_INSTANCING
+           gInstWp = instanceMatrix * gInstWp;
+         #endif
+         float tipFlex = clamp(position.y / 0.26, 0.0, 1.0);
+         tipFlex *= tipFlex;
+         float gWindSpeed = 1.0 + (uWindFactor - 1.0) * 0.72;
+         float gPhase = uTime * 2.1 * gWindSpeed + gInstWp.x * 1.15 + gInstWp.z * 0.9;
+         transformed.x += sin(gPhase) * 0.075 * uWindFactor * tipFlex;
+         transformed.z += cos(gPhase * 0.78) * 0.045 * uWindFactor * tipFlex;`,
+      );
+  };
+
+  let gSeed = 4099;
+  const gRand = () => {
+    gSeed = (gSeed * 16807) % 2147483647;
+    return (gSeed - 1) / 2147483646;
+  };
+  const grassBladeCount = 640;
+  const grassMesh = new THREE.InstancedMesh(grassBladeGeo, grassMat, grassBladeCount);
+  grassMesh.receiveShadow = true;
+
+  for (let i = 0; i < grassBladeCount; i++) {
+    let gx = 0;
+    let gz = 0;
+    if (i < 220) {
+      // Cluster tightly around timber fence perimeter
+      const side = i % 4;
+      const along = -fenceR + gRand() * fenceR * 2;
+      const j = (gRand() - 0.5) * 0.85;
+      if (side === 0) {
+        gx = along;
+        gz = -fenceR + j;
+      } else if (side === 1) {
+        gx = along;
+        gz = fenceR + j;
+      } else if (side === 2) {
+        gx = -fenceR + j;
+        gz = along;
+      } else {
+        gx = fenceR + j;
+        gz = along;
+      }
+    } else if (i < 420) {
+      // Rim around concrete cutaway plinth & gravel apron
+      const angle = gRand() * Math.PI * 2;
+      const rx = slabW * 0.5 + 0.72 + gRand() * 1.1;
+      const rz = slabD * 0.5 + 0.72 + gRand() * 1.1;
+      gx = Math.cos(angle) * rx;
+      gz = Math.sin(angle) * rz;
+    } else {
+      // Scattered meadows & plot edges
+      gx = (gRand() - 0.5) * 21;
+      gz = (gRand() - 0.5) * 21;
+      if (Math.abs(gx) < slabW * 0.55 && Math.abs(gz) < slabD * 0.55) {
+        gx += gx >= 0 ? 4.4 : -4.4;
+      }
+    }
+    dummy.position.set(gx, -1.24, gz);
+    dummy.rotation.set((gRand() - 0.5) * 0.22, gRand() * Math.PI * 2, (gRand() - 0.5) * 0.16);
+    const sc = 0.75 + gRand() * 0.75;
+    dummy.scale.set(sc, sc * (0.85 + gRand() * 0.5), sc);
+    dummy.updateMatrix();
+    grassMesh.setMatrixAt(i, dummy.matrix);
+    col.setHSL(0.25 + gRand() * 0.08, 0.38 + gRand() * 0.18, 0.2 + gRand() * 0.12);
+    grassMesh.setColorAt(i, col);
+  }
+  grassMesh.instanceMatrix.needsUpdate = true;
+  if (grassMesh.instanceColor) grassMesh.instanceColor.needsUpdate = true;
+  grassMesh.computeBoundingSphere();
+  group.add(grassMesh);
+
   disposables.push(
     groundTex,
     terrainGeo,
     soilGroundMat,
+    gravelApronGeo,
+    gravelApronMat,
     padGeo,
     padMat,
     postGeo,
@@ -678,8 +1214,10 @@ export function buildFarmLandscape(
     woodMat,
     tuftGeo,
     tuftMat,
+    grassBladeGeo,
+    grassMat,
   );
-  return { group, soilGroundMat };
+  return { group, soilGroundMat, windUniform };
 }
 
 function createSoftGlowSpriteTexture(anisotropy: number): THREE.CanvasTexture {
@@ -722,14 +1260,14 @@ export function buildAtmosphereParticles(
 ): AtmosphereParticleRig {
   const spriteTex = createSoftGlowSpriteTexture(anisotropy);
 
-  // 1. Drifting Sunbeam Dust Motes inside Polyhouse
-  const dustCount = 84;
+  // 1. Subtle floating dust motes catching sunlight shafts inside greenhouse
+  const dustCount = 72;
   const dustPositions = new Float32Array(dustCount * 3);
   const dustSeeds = new Float32Array(dustCount * 3);
   for (let i = 0; i < dustCount; i++) {
-    const x = ((i * 37) % 100) / 100 * (polyW * 1.6) - polyW * 0.8;
-    const y = 0.25 + (((i * 53) % 100) / 100) * (polyH + 0.3);
-    const z = ((i * 71) % 100) / 100 * (polyD * 1.7) - polyD * 0.85;
+    const x = (((i * 37) % 100) / 100) * (polyW * 1.6) - polyW * 0.8;
+    const y = 0.28 + (((i * 53) % 100) / 100) * (polyH + 0.3);
+    const z = (((i * 71) % 100) / 100) * (polyD * 1.7) - polyD * 0.85;
     dustPositions[i * 3] = x;
     dustPositions[i * 3 + 1] = y;
     dustPositions[i * 3 + 2] = z;
@@ -742,9 +1280,9 @@ export function buildAtmosphereParticles(
   const dustMat = new THREE.PointsMaterial({
     color: 0xfef3c7,
     map: spriteTex,
-    size: 0.055,
+    size: 0.036,
     transparent: true,
-    opacity: 0.42,
+    opacity: 0.28,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -755,9 +1293,9 @@ export function buildAtmosphereParticles(
   const mistHazeGroup = new THREE.Group();
   const mistGeo = new THREE.SphereGeometry(0.48, 10, 8);
   const mistMat = new THREE.MeshBasicMaterial({
-    color: 0xd1fae5,
+    color: 0xe2f3ed,
     transparent: true,
-    opacity: 0.09,
+    opacity: 0.075,
     depthWrite: false,
   });
   const mistPuffs: AtmosphereParticleRig['mistPuffs'] = [];
@@ -778,16 +1316,15 @@ export function buildAtmosphereParticles(
     });
   });
 
-  // 3. Effervescent Nutrient Micro-Bubbles in A/B Tanks & Sump
+  // 3. Effervescent Nutrient Micro-Bubbles in A/B Tanks
   const tankBubblesGroup = new THREE.Group();
-  const bubbleGeo = new THREE.SphereGeometry(0.014, 6, 6);
+  const bubbleGeo = new THREE.SphereGeometry(0.012, 6, 6);
   const bubbleMat = new THREE.MeshBasicMaterial({
     color: 0x99f6e4,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.65,
   });
   const tankBubbles: AtmosphereParticleRig['tankBubbles'] = [];
-  // Tank A (-2.98, -2.12), Tank B (-2.98, -1.68)
   [
     { x: -2.98, z: -2.12 },
     { x: -2.98, z: -1.68 },

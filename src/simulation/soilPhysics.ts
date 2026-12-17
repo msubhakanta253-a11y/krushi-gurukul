@@ -9,9 +9,11 @@ import {
 } from '../types/classroom';
 import {
   CULTIVATION_PLANS,
+  computePhotosynthesisUmol,
   computePolyhouseClimate,
   evaluateCropGrowth,
   parseStageTargetEc,
+  parseStageTargetPh,
 } from './cropCultivation';
 
 export const SOIL_PROFILES: Record<SoilTypeId, SoilHydraulicProfile> = {
@@ -21,6 +23,10 @@ export const SOIL_PROFILES: Record<SoilTypeId, SoilHydraulicProfile> = {
     pwpPct: 10,
     fcPct: 22,
     satPct: 43,
+    thetaR: 6.5,
+    thetaS: 43,
+    vgAlphaCmInv: 0.075,
+    vgN: 1.89,
     kSatCmHr: 4.2,
     lateralSpread: 0.72,
     sandPct: 68,
@@ -36,6 +42,10 @@ export const SOIL_PROFILES: Record<SoilTypeId, SoilHydraulicProfile> = {
     pwpPct: 15,
     fcPct: 31,
     satPct: 48,
+    thetaR: 8.5,
+    thetaS: 48,
+    vgAlphaCmInv: 0.02,
+    vgN: 1.41,
     kSatCmHr: 1.6,
     lateralSpread: 1.0,
     sandPct: 26,
@@ -51,6 +61,10 @@ export const SOIL_PROFILES: Record<SoilTypeId, SoilHydraulicProfile> = {
     pwpPct: 21,
     fcPct: 38,
     satPct: 50,
+    thetaR: 11.5,
+    thetaS: 50,
+    vgAlphaCmInv: 0.019,
+    vgN: 1.31,
     kSatCmHr: 0.45,
     lateralSpread: 1.38,
     sandPct: 28,
@@ -67,32 +81,142 @@ function computeEnergyAndCistern(
   climate: PhysicsSnapshot['climate'],
   irrigationActive: boolean,
   appliedLiters: number,
+  rainHarvestLiters = 0,
 ): { solarKw: number; powerDrawKw: number; cisternLevelPct: number } {
   // 18 m2 monocrystalline microgrid PV array @ 19.5% system efficiency
   const solarKw = Number(((solarWm2 * 18 * 0.195) / 1000).toFixed(2));
   const fanKw = climate.fansActive ? 0.75 : 0;
+  const hafKw = climate.hafActive ? 0.14 : 0;
   const fogKw = climate.foggerActive ? 0.32 : 0;
   const ledKw = climate.growLightActive ? 1.1 : 0;
   const pumpKw = irrigationActive ? 0.24 : 0;
   const baseSensorsKw = 0.08;
-  const powerDrawKw = Number((baseSensorsKw + fanKw + fogKw + ledKw + pumpKw).toFixed(2));
-  // 2,500 L exterior rainwater catchment tank drawn by irrigation volume
+  const powerDrawKw = Number((baseSensorsKw + fanKw + hafKw + fogKw + ledKw + pumpKw).toFixed(2));
+  // 2,500 L exterior rainwater catchment tank drawn by irrigation and refilled by roof rain runoff
   const cisternLevelPct = Number(
-    Math.max(8, Math.min(100, 92 - (appliedLiters / 2500) * 100)).toFixed(1),
+    Math.max(8, Math.min(100, 92 + ((rainHarvestLiters - appliedLiters) / 2500) * 100)).toFixed(
+      1,
+    ),
   );
   return { solarKw, powerDrawKw, cisternLevelPct };
 }
 
+export function computeAutoTriggerVwc(
+  profile: SoilHydraulicProfile,
+  madPct: number,
+  modelId: FarmModelId,
+): number {
+  const clampedMad = Math.max(25, Math.min(90, madPct));
+  if (modelId === 'hydroponic-nft') {
+    return Number((30 + (41.5 - 30) * (clampedMad / 100)).toFixed(1));
+  }
+  return Number((profile.pwpPct + (profile.fcPct - profile.pwpPct) * (clampedMad / 100)).toFixed(1));
+}
+
+export function computeActiveFertigationEc(
+  state: Pick<SimulationState, 'fertigationMode' | 'targetEc'>,
+  stageEcMid: number,
+): number {
+  if (state.fertigationMode === 'flush') return 0.35;
+  if (state.fertigationMode === 'feed') {
+    return Number(Math.max(0.8, Math.min(3.2, state.targetEc)).toFixed(2));
+  }
+  return Number(stageEcMid.toFixed(2));
+}
+
+export function buildSoilRetentionCurvePoints(
+  soilType: SoilTypeId,
+): Array<{ kpaAbs: number; vwcPct: number }> {
+  const profile = SOIL_PROFILES[soilType];
+  const m = 1 - 1 / profile.vgN;
+  const steps = 24;
+  const minLog = Math.log10(0.8);
+  const maxLog = Math.log10(220);
+  const points: Array<{ kpaAbs: number; vwcPct: number }> = [];
+  for (let i = 0; i < steps; i++) {
+    const kpaAbs = Math.pow(10, minLog + ((maxLog - minLog) * i) / (steps - 1));
+    const hCm = kpaAbs / 0.0980665;
+    const se = Math.pow(1 + Math.pow(profile.vgAlphaCmInv * hCm, profile.vgN), -m);
+    const vwcPct = Number((profile.thetaR + (profile.thetaS - profile.thetaR) * se).toFixed(1));
+    points.push({ kpaAbs: Number(kpaAbs.toFixed(2)), vwcPct });
+  }
+  return points;
+}
+
+export function refillCistern(prev: PhysicsSnapshot): PhysicsSnapshot {
+  const nextRainHarvest = Number(
+    Math.max(prev.rainHarvestLiters ?? 0, prev.appliedLiters + 100).toFixed(2),
+  );
+  const energy = computeEnergyAndCistern(
+    prev.climate.solarWm2,
+    prev.climate,
+    prev.irrigationActive,
+    prev.appliedLiters,
+    nextRainHarvest,
+  );
+  return {
+    ...prev,
+    rainHarvestLiters: nextRainHarvest,
+    cisternLevelPct: energy.cisternLevelPct,
+  };
+}
+
+function computeEffectiveSaturation(vwcPct: number, profile: SoilHydraulicProfile): number {
+  return Math.max(
+    0.03,
+    Math.min(0.996, (vwcPct - profile.thetaR) / Math.max(1, profile.thetaS - profile.thetaR)),
+  );
+}
+
+/**
+ * van Genuchten soil-water retention equation: h(Theta) = -(1/alpha) * (Theta^(-1/m) - 1)^(1/n)
+ */
 export function computeMatricPotentialKpa(
   vwcPct: number,
   profile: SoilHydraulicProfile,
 ): number {
-  const effectiveSat = Math.max(
-    0.04,
-    Math.min(1.0, (vwcPct - profile.pwpPct * 0.7) / (profile.satPct - profile.pwpPct * 0.7)),
-  );
-  const rawKpa = -5 * Math.pow(effectiveSat, -2.35);
-  return Number(Math.max(-180, Math.min(-2, rawKpa)).toFixed(1));
+  const se = computeEffectiveSaturation(vwcPct, profile);
+  const m = 1 - 1 / profile.vgN;
+  const hCm = -(1 / profile.vgAlphaCmInv) * Math.pow(Math.pow(se, -1 / m) - 1, 1 / profile.vgN);
+  const kpa = hCm * 0.0980665;
+  return Number(Math.max(-220, Math.min(-0.8, kpa)).toFixed(1));
+}
+
+/**
+ * Mualem unsaturated hydraulic conductivity K(Theta) in mm/hr.
+ */
+function computeMualemConductivityMmHr(vwcPct: number, profile: SoilHydraulicProfile): number {
+  const se = computeEffectiveSaturation(vwcPct, profile);
+  const m = 1 - 1 / profile.vgN;
+  const term = 1 - Math.pow(1 - Math.pow(se, 1 / m), m);
+  return profile.kSatCmHr * 10 * Math.sqrt(se) * term * term;
+}
+
+function computeRootOxygenPct(
+  vwcPct: number,
+  profile: SoilHydraulicProfile,
+  modelId: FarmModelId,
+  irrigationActive: boolean,
+): number {
+  if (modelId === 'hydroponic-nft') {
+    return irrigationActive ? 94 : 62;
+  }
+  const airPorosity = Math.max(0.5, profile.thetaS - vwcPct);
+  // Healthy root aeration needs >= ~12% air-filled porosity
+  const norm = airPorosity / Math.max(1, profile.thetaS - profile.fcPct * 0.85);
+  return Number(Math.max(24, Math.min(99, 28 + Math.min(1.05, norm) * 68)).toFixed(0));
+}
+
+function classifyCalciumFlow(
+  ecDsM: number,
+  maxTargetEc: number,
+  vpdKpa: number,
+  rhPct: number,
+  etMmHr: number,
+): PhysicsSnapshot['calciumStatus'] {
+  if (ecDsM > maxTargetEc + 0.35) return 'High Salt';
+  if (rhPct >= 86 || vpdKpa < 0.45 || etMmHr < 0.06) return 'Low Ca Flow';
+  return 'Optimal';
 }
 
 export function classifySoilHealth(
@@ -123,24 +247,46 @@ export function resolveAutoValve(
   drainageMmHr: number,
   profile: SoilHydraulicProfile,
   modelId: FarmModelId,
+  autoMadPct = 50,
+  prevPulsePhase: PhysicsSnapshot['pulsePhase'] = 'steady',
 ): boolean {
   if (dripMode === 'on') return true;
   if (dripMode === 'off') return false;
 
+  const triggerVwc = computeAutoTriggerVwc(profile, autoMadPct, modelId);
+  const wasCalling = prevActive || prevPulsePhase === 'pulse-soak';
+
   if (modelId === 'hydroponic-nft') {
-    if (!prevActive && loamVwc <= 36) return true;
-    if (prevActive && loamVwc >= 42.5) return false;
-    return prevActive;
+    if (!wasCalling && loamVwc <= triggerVwc) return true;
+    if (wasCalling && loamVwc >= 42.5) return false;
+    return wasCalling;
   }
 
-  const madThreshold = profile.pwpPct + (profile.fcPct - profile.pwpPct) * 0.5;
-  if (!prevActive && (matricKpa <= -28 || loamVwc <= madThreshold)) {
+  if (!wasCalling && (matricKpa <= -28 || loamVwc <= triggerVwc)) {
     return true;
   }
-  if (prevActive && (loamVwc >= profile.fcPct - 0.3 || drainageMmHr > 0.45)) {
+  if (wasCalling && (loamVwc >= profile.fcPct - 0.3 || drainageMmHr > 0.45)) {
     return false;
   }
-  return prevActive;
+  return wasCalling;
+}
+
+export function resolvePulseIrrigation(
+  baseWantWater: boolean,
+  pulseEnabled: boolean,
+  simHours: number,
+): { irrigationActive: boolean; pulsePhase: PhysicsSnapshot['pulsePhase'] } {
+  if (!baseWantWater) {
+    return { irrigationActive: false, pulsePhase: 'steady' };
+  }
+  if (!pulseEnabled) {
+    return { irrigationActive: true, pulsePhase: 'steady' };
+  }
+  const cycleMin = (((simHours * 60) % 30) + 30) % 30;
+  if (cycleMin < 10) {
+    return { irrigationActive: true, pulsePhase: 'pulse-on' };
+  }
+  return { irrigationActive: false, pulsePhase: 'pulse-soak' };
 }
 
 function estimateBiomass(modelId: FarmModelId, dat: number): number {
@@ -182,8 +328,14 @@ export function createInitialPhysics(
         depth: 30,
         soilType,
         dripMode,
+        pulseIrrigation: false,
+        autoMadPct: 50,
+        fertigationMode: 'auto',
+        targetEc: 1.8,
         climateMode: 'diurnal',
         seasonId: 'summer',
+        weatherId: 'clear',
+        climateProfileId: 'balanced',
         solarHourOffset: 9.5,
         autoClimate: true,
         ventOverride: false,
@@ -191,26 +343,56 @@ export function createInitialPhysics(
         fanOverride: false,
         foggerOverride: false,
         growLightOverride: false,
+        hafOverride: false,
+        co2Override: false,
         isPlaying: true,
         simSpeed: 1,
         showSensors: true,
         showRoots: true,
         modelId,
       };
-  const climate = computePolyhouseClimate(effectiveState, growth.lai, irrigationActive, 0);
+  const baseWantWater = dripMode !== 'off';
+  const pulseRes = resolvePulseIrrigation(baseWantWater, effectiveState.pulseIrrigation, 0);
+  const autoTriggerVwc = computeAutoTriggerVwc(profile, effectiveState.autoMadPct, modelId);
+  const activeTargetEc = computeActiveFertigationEc(effectiveState, stageEc.mid);
+  const climate = computePolyhouseClimate(effectiveState, growth.lai, pulseRes.irrigationActive, 0);
   const etMmHr = computeEtMmHr(effectiveState, growth.activeKc, climate.vpdKpa, climate.parUmol);
   const emittersApprox = isNft ? 5.0 : modelId === 'open-furrow' ? 2.8 : 3.6;
-  const infiltrationMmHr = irrigationActive
+  const infiltrationMmHr = pulseRes.irrigationActive
     ? Number((effectiveState.flow * emittersApprox * (isNft ? 0.45 : 0.55)).toFixed(2))
     : 0;
   const topEc = Number(Math.max(0.65, stageEc.mid - 0.08).toFixed(2));
   const loamEc = stageEc.mid;
   const subEc = Number(Math.min(3.2, stageEc.mid + 0.14).toFixed(2));
-  const energy = computeEnergyAndCistern(climate.solarWm2, climate, irrigationActive, 0);
+  const stagePh = parseStageTargetPh(growth.stage.targetPh);
+  const energy = computeEnergyAndCistern(climate.solarWm2, climate, pulseRes.irrigationActive, 0, 0);
+  const rootOxygenPct = computeRootOxygenPct(initialLoam, profile, modelId, pulseRes.irrigationActive);
+  const photosynthesisUmol = computePhotosynthesisUmol(
+    modelId,
+    climate.parUmol,
+    climate.co2Ppm,
+    climate.tempC,
+    climate.vpdKpa,
+    growth.lai,
+    1.0,
+  );
+  const calciumStatus = classifyCalciumFlow(
+    loamEc,
+    stageEc.max,
+    climate.vpdKpa,
+    climate.rhPct,
+    etMmHr,
+  );
+  const tBaseC = isNft ? 4.5 : 10.0;
+  const avgDailyGdd = Math.max(4, Math.min(20, climate.tempC - tBaseC));
+  const initialGdd = Number((startDat * avgDailyGdd).toFixed(1));
+  const initDrain = isNft ? 0 : 0.06;
 
   return {
     simHours: 0,
     daysAfterTransplant: startDat,
+    gddAccum: initialGdd,
+    rainHarvestLiters: 0,
     cropStage: growth.stage.id,
     cropStageLabel: growth.stage.name,
     growthProgress: growth.growthProgress,
@@ -219,7 +401,10 @@ export function createInitialPhysics(
     lai: growth.lai,
     biomassKgSqM: estimateBiomass(modelId, startDat),
     climate,
-    irrigationActive,
+    irrigationActive: pulseRes.irrigationActive,
+    pulsePhase: pulseRes.pulsePhase,
+    activeTargetEc,
+    autoTriggerVwc,
     topsoilVwc: initialTop,
     loamVwc: initialLoam,
     subsoilVwc: initialSub,
@@ -230,7 +415,7 @@ export function createInitialPhysics(
     subsoilEc: subEc,
     infiltrationMmHr,
     etMmHr,
-    drainageMmHr: isNft ? 0 : 0.06,
+    drainageMmHr: initDrain,
     appliedLiters: 0,
     leachedLiters: 0,
     leachedNitrateG: 0,
@@ -238,8 +423,27 @@ export function createInitialPhysics(
     solarKw: energy.solarKw,
     powerDrawKw: energy.powerDrawKw,
     cisternLevelPct: energy.cisternLevelPct,
-    healthState: classifySoilHealth(initialLoam, profile, 0.06, modelId),
-    history: [{ t: 0, top: initialTop, loam: initialLoam, sub: initialSub }],
+    rootOxygenPct,
+    rootPh: stagePh.mid,
+    photosynthesisUmol,
+    calciumStatus,
+    healthState: classifySoilHealth(initialLoam, profile, initDrain, modelId),
+    history: [
+      {
+        t: 0,
+        top: initialTop,
+        loam: initialLoam,
+        sub: initialSub,
+        infil: infiltrationMmHr,
+        et: etMmHr,
+        drain: initDrain,
+        ec: loamEc,
+        photo: photosynthesisUmol,
+        par: climate.parUmol,
+        dli: climate.dliMolSqM,
+        nitrateG: 0,
+      },
+    ],
     climateHistory: [
       {
         t: 0,
@@ -275,6 +479,7 @@ export function rebasePhysicsForSoil(
     loamVwc: loam,
     subsoilVwc: sub,
     matricKpa,
+    autoTriggerVwc: computeAutoTriggerVwc(profile, 50, modelId),
     healthState: classifySoilHealth(loam, profile, prev.drainageMmHr, modelId),
     history: prev.history.map((pt) => ({
       ...pt,
@@ -307,7 +512,7 @@ export function syncInstantFluxes(
 ): PhysicsSnapshot {
   const profile = SOIL_PROFILES[state.soilType];
   const isNft = state.modelId === 'hydroponic-nft';
-  const irrigationActive = resolveAutoValve(
+  const baseWantWater = resolveAutoValve(
     state.dripMode,
     prev.irrigationActive,
     prev.loamVwc,
@@ -315,7 +520,12 @@ export function syncInstantFluxes(
     prev.drainageMmHr,
     profile,
     state.modelId,
+    state.autoMadPct,
+    prev.pulsePhase,
   );
+  const pulseRes = resolvePulseIrrigation(baseWantWater, state.pulseIrrigation, prev.simHours);
+  const irrigationActive = pulseRes.irrigationActive;
+  const autoTriggerVwc = computeAutoTriggerVwc(profile, state.autoMadPct, state.modelId);
   const climate = computePolyhouseClimate(state, prev.lai, irrigationActive, prev.simHours);
   const infiltrationMmHr = irrigationActive
     ? Number((state.flow * emittersPerSqM * (isNft ? 0.45 : 0.55)).toFixed(2))
@@ -326,16 +536,51 @@ export function syncInstantFluxes(
     climate,
     irrigationActive,
     prev.appliedLiters,
+    prev.rainHarvestLiters ?? 0,
   );
+  const stagePh = parseStageTargetPh(
+    (CULTIVATION_PLANS[state.modelId].stages.find((s) => s.id === prev.cropStage) ??
+      CULTIVATION_PLANS[state.modelId].stages[0]).targetPh,
+  );
+  const stageEc = parseStageTargetEc(
+    (CULTIVATION_PLANS[state.modelId].stages.find((s) => s.id === prev.cropStage) ??
+      CULTIVATION_PLANS[state.modelId].stages[0]).targetEc,
+  );
+  const activeTargetEc = computeActiveFertigationEc(state, stageEc.mid);
+  const rootOxygenPct = computeRootOxygenPct(prev.loamVwc, profile, state.modelId, irrigationActive);
+  const photosynthesisUmol = computePhotosynthesisUmol(
+    state.modelId,
+    climate.parUmol,
+    climate.co2Ppm,
+    climate.tempC,
+    climate.vpdKpa,
+    prev.lai,
+    prev.healthState === 'OPTIMAL' ? 1.0 : 0.65,
+  );
+  const calciumStatus = classifyCalciumFlow(
+    prev.ecDsM,
+    stageEc.max,
+    climate.vpdKpa,
+    climate.rhPct,
+    etMmHr,
+  );
+
   return {
     ...prev,
     climate,
     irrigationActive,
+    pulsePhase: pulseRes.pulsePhase,
+    activeTargetEc,
+    autoTriggerVwc,
     infiltrationMmHr,
     etMmHr,
     solarKw: energy.solarKw,
     powerDrawKw: energy.powerDrawKw,
     cisternLevelPct: energy.cisternLevelPct,
+    rootOxygenPct,
+    rootPh: prev.rootPh ?? stagePh.mid,
+    photosynthesisUmol,
+    calciumStatus,
   };
 }
 
@@ -361,6 +606,7 @@ export function setCropDay(
     : 0;
 
   const stageEc = parseStageTargetEc(growth.stage.targetEc);
+  const stagePh = parseStageTargetPh(growth.stage.targetPh);
   const topEc = Number(Math.max(0.65, stageEc.mid - 0.08).toFixed(2));
   const loamEc = stageEc.mid;
   const subEc = Number(Math.min(3.2, stageEc.mid + 0.14).toFixed(2));
@@ -369,11 +615,39 @@ export function setCropDay(
     climate,
     prev.irrigationActive,
     prev.appliedLiters,
+    prev.rainHarvestLiters ?? 0,
+  );
+  const tBaseC = isNft ? 4.5 : 10.0;
+  const nominalDailyGdd = Math.max(4, Math.min(20, climate.tempC - tBaseC));
+  const updatedGdd = Number((clampedDat * nominalDailyGdd).toFixed(1));
+  const profile = SOIL_PROFILES[state.soilType];
+  const rootOxygenPct = computeRootOxygenPct(
+    prev.loamVwc,
+    profile,
+    state.modelId,
+    prev.irrigationActive,
+  );
+  const photosynthesisUmol = computePhotosynthesisUmol(
+    state.modelId,
+    climate.parUmol,
+    climate.co2Ppm,
+    climate.tempC,
+    climate.vpdKpa,
+    growth.lai,
+    prev.healthState === 'OPTIMAL' ? 1.0 : 0.65,
+  );
+  const calciumStatus = classifyCalciumFlow(
+    loamEc,
+    stageEc.max,
+    climate.vpdKpa,
+    climate.rhPct,
+    etMmHr,
   );
 
   return {
     ...prev,
     daysAfterTransplant: clampedDat,
+    gddAccum: updatedGdd,
     cropStage: growth.stage.id,
     cropStageLabel: growth.stage.name,
     growthProgress: growth.growthProgress,
@@ -381,6 +655,8 @@ export function setCropDay(
     activeRootDepthCm: growth.activeRootDepthCm,
     lai: growth.lai,
     biomassKgSqM: estimateBiomass(state.modelId, clampedDat),
+    activeTargetEc: computeActiveFertigationEc(state, stageEc.mid),
+    autoTriggerVwc: computeAutoTriggerVwc(profile, state.autoMadPct, state.modelId),
     ecDsM: loamEc,
     topsoilEc: topEc,
     loamEc,
@@ -391,6 +667,10 @@ export function setCropDay(
     solarKw: energy.solarKw,
     powerDrawKw: energy.powerDrawKw,
     cisternLevelPct: energy.cisternLevelPct,
+    rootOxygenPct,
+    rootPh: stagePh.mid,
+    photosynthesisUmol,
+    calciumStatus,
   };
 }
 
@@ -413,14 +693,30 @@ export function stepSoilPhysics(
   const subSteps = 4;
   const dtHr = simHoursDelta / subSteps;
 
+  const isNft = state.modelId === 'hydroponic-nft';
+  const prevClimate = prev.climate;
+  const tBaseC = isNft ? 4.5 : 10.0;
+  const prevEffTemp = Math.max(tBaseC, Math.min(30, prevClimate.tempC));
+  const dailyGddRate = prevEffTemp - tBaseC;
+  const nominalDailyGdd = isNft ? 15.5 : 14.5;
+  const thermalDevPace = Math.max(
+    0.55,
+    Math.min(1.4, 0.5 + (dailyGddRate / nominalDailyGdd) * 0.4 + (prevClimate.dliMolSqM / 20) * 0.14),
+  );
+  const gddGain = dailyGddRate * (simHoursDelta / 24);
+  const nextGddAccum = Number(((prev.gddAccum ?? 0) + gddGain).toFixed(1));
+
   const nextDat = Math.min(
     calendar.cycleDays,
-    prev.daysAfterTransplant + simHoursDelta / 24,
+    prev.daysAfterTransplant + (simHoursDelta / 24) * thermalDevPace,
   );
   const growth = evaluateCropGrowth(state.modelId, nextDat);
 
-  const isNft = state.modelId === 'hydroponic-nft';
-  const irrigationActive = resolveAutoValve(
+  const stageEc = parseStageTargetEc(growth.stage.targetEc);
+  const activeTargetEc = computeActiveFertigationEc(state, stageEc.mid);
+  const autoTriggerVwc = computeAutoTriggerVwc(profile, state.autoMadPct, state.modelId);
+
+  const baseWantWater = resolveAutoValve(
     state.dripMode,
     prev.irrigationActive,
     prev.loamVwc,
@@ -428,9 +724,12 @@ export function stepSoilPhysics(
     prev.drainageMmHr,
     profile,
     state.modelId,
+    state.autoMadPct,
+    prev.pulsePhase,
   );
-
   const nextHours = prev.simHours + simHoursDelta;
+  const pulseRes = resolvePulseIrrigation(baseWantWater, state.pulseIrrigation, nextHours);
+  const irrigationActive = pulseRes.irrigationActive;
   const climate = computePolyhouseClimate(
     state,
     growth.lai,
@@ -440,15 +739,20 @@ export function stepSoilPhysics(
     simHoursDelta,
   );
   const etMmHr = computeEtMmHr(state, growth.activeKc, climate.vpdKpa, climate.parUmol);
+  // Polyhouse 36 m2 roof channels rainfall (85% runoff recovery) into exterior tank
+  const rainCatchL =
+    state.modelId !== 'open-furrow' && climate.rainMmHr > 0
+      ? climate.rainMmHr * 36 * 0.85 * simHoursDelta
+      : 0;
+  const nextRainHarvestL = Number(((prev.rainHarvestLiters ?? 0) + rainCatchL).toFixed(2));
 
   const bedAreaSqM = 10.8;
   const activeEmitters = 24;
   const totalFlowLitersHr = irrigationActive ? state.flow * activeEmitters : 0;
 
-  const stageEc = parseStageTargetEc(growth.stage.targetEc);
+  const stagePh = parseStageTargetPh(growth.stage.targetPh);
   const vpdStressFactor =
     climate.vpdKpa > 1.45 ? 0.72 : climate.vpdKpa < 0.5 ? 0.85 : 1.0;
-  const parFactor = Math.min(1.12, 0.38 + climate.parUmol / 920);
 
   if (isNft) {
     const supplyMmHr = irrigationActive ? state.flow * emittersPerSqM * 0.45 : 0;
@@ -464,14 +768,35 @@ export function stepSoilPhysics(
       rootMat = Math.max(18, Math.min(44, rootMat));
       film = Math.max(20, Math.min(45, rootMat + (irrigationActive ? 1.5 : -2.0)));
       sump = Math.max(22, Math.min(43, sump + ((supplyMmHr - etMmHr) / 300) * 100 * dtHr));
-      const fertPull = irrigationActive ? (stageEc.mid - ec) * 0.12 : 0;
-      ec = Math.max(0.8, Math.min(2.8, ec + (fertPull + etMmHr * 0.014) * dtHr));
+      const fertPull = irrigationActive ? (activeTargetEc - ec) * 0.24 : 0;
+      ec = Math.max(0.45, Math.min(3.4, ec + (fertPull + etMmHr * 0.014) * dtHr));
       appliedL += (irrigationActive ? etMmHr * bedAreaSqM : 0) * dtHr;
     }
 
-    const filmEc = Number(Math.max(0.65, ec - 0.04).toFixed(2));
+    const filmEc = Number(Math.max(0.4, ec - 0.04).toFixed(2));
     const rootEc = Number(ec.toFixed(2));
-    const sumpEc = Number(Math.min(3.0, ec + 0.06).toFixed(2));
+    const sumpEc = Number(Math.min(3.5, ec + 0.06).toFixed(2));
+
+    const healthState = classifySoilHealth(rootMat, profile, 0, state.modelId);
+    const rootOxygenPct = computeRootOxygenPct(rootMat, profile, state.modelId, irrigationActive);
+    const oxygenPenalty = rootOxygenPct < 55 ? 0.65 : 1.0;
+    const stressFactor = (healthState === 'OPTIMAL' ? 1 : 0.4) * vpdStressFactor * oxygenPenalty;
+    const photosynthesisUmol = computePhotosynthesisUmol(
+      state.modelId,
+      climate.parUmol,
+      climate.co2Ppm,
+      climate.tempC,
+      climate.vpdKpa,
+      growth.lai,
+      stressFactor,
+    );
+    const assimRatio = Math.max(0, photosynthesisUmol / 18);
+    const biomassGain =
+      (simHoursDelta / 24 / calendar.cycleDays) *
+      calendar.targetYieldKgSqM *
+      1.35 *
+      assimRatio *
+      (growth.growthProgress > 0.2 ? 1 : 0.25);
 
     const lastPt = prev.history[prev.history.length - 1];
     let history = prev.history;
@@ -484,6 +809,14 @@ export function stepSoilPhysics(
           top: Number(film.toFixed(1)),
           loam: Number(rootMat.toFixed(1)),
           sub: Number(sump.toFixed(1)),
+          infil: Number(supplyMmHr.toFixed(2)),
+          et: etMmHr,
+          drain: 0,
+          ec: rootEc,
+          photo: photosynthesisUmol,
+          par: climate.parUmol,
+          dli: climate.dliMolSqM,
+          nitrateG: 0,
         },
       ];
       climateHistory = [
@@ -500,20 +833,33 @@ export function stepSoilPhysics(
       ];
     }
 
-    const healthState = classifySoilHealth(rootMat, profile, 0, state.modelId);
-    const stressFactor = (healthState === 'OPTIMAL' ? 1 : 0.4) * vpdStressFactor * parFactor;
-    const biomassGain =
-      (simHoursDelta / 24 / calendar.cycleDays) *
-      calendar.targetYieldKgSqM *
-      1.45 *
-      stressFactor *
-      (growth.growthProgress > 0.25 ? 1 : 0.2);
-
-    const nftEnergy = computeEnergyAndCistern(climate.solarWm2, climate, irrigationActive, appliedL);
+    const rootPh = Number(
+      (
+        (prev.rootPh ?? stagePh.mid) +
+        ((stagePh.mid - (prev.rootPh ?? stagePh.mid)) * 0.2 + (rootEc - stageEc.mid) * 0.03) *
+          simHoursDelta
+      ).toFixed(2),
+    );
+    const calciumStatus = classifyCalciumFlow(
+      rootEc,
+      stageEc.max,
+      climate.vpdKpa,
+      climate.rhPct,
+      etMmHr,
+    );
+    const nftEnergy = computeEnergyAndCistern(
+      climate.solarWm2,
+      climate,
+      irrigationActive,
+      appliedL,
+      nextRainHarvestL,
+    );
 
     return {
       simHours: nextHours,
       daysAfterTransplant: Number(nextDat.toFixed(2)),
+      gddAccum: nextGddAccum,
+      rainHarvestLiters: nextRainHarvestL,
       cropStage: growth.stage.id,
       cropStageLabel: growth.stage.name,
       growthProgress: growth.growthProgress,
@@ -525,6 +871,9 @@ export function stepSoilPhysics(
       ),
       climate,
       irrigationActive,
+      pulsePhase: pulseRes.pulsePhase,
+      activeTargetEc,
+      autoTriggerVwc,
       topsoilVwc: Number(film.toFixed(1)),
       loamVwc: Number(rootMat.toFixed(1)),
       subsoilVwc: Number(sump.toFixed(1)),
@@ -543,13 +892,19 @@ export function stepSoilPhysics(
       solarKw: nftEnergy.solarKw,
       powerDrawKw: nftEnergy.powerDrawKw,
       cisternLevelPct: nftEnergy.cisternLevelPct,
+      rootOxygenPct,
+      rootPh,
+      photosynthesisUmol,
+      calciumStatus,
       healthState,
       history,
       climateHistory,
     };
   }
 
-  const rawInfiltrationMmHr = irrigationActive ? state.flow * emittersPerSqM * 0.55 : 0;
+  const openRainInfilMmHr = state.modelId === 'open-furrow' ? climate.rainMmHr * 0.35 : 0;
+  const rawInfiltrationMmHr =
+    (irrigationActive ? state.flow * emittersPerSqM * 0.55 : 0) + openRainInfilMmHr;
   const surfaceEvapMultiplier = state.modelId === 'open-furrow' ? 0.3 : 1.0;
   // Physical coupling of inspected soil slice depth (15-60 cm) to active rooting reservoir capacity
   const depthScale = Math.max(0.45, Math.min(1.0, state.depth / 45));
@@ -568,7 +923,6 @@ export function stepSoilPhysics(
   const dTop = Math.max(70, 150 * depthScale);
   const dLoam = Math.max(95, 200 * depthScale);
   const dSub = Math.max(120, 250 * depthScale);
-  const kSatMmHr = profile.kSatCmHr * 10;
 
   for (let s = 0; s < subSteps; s++) {
     const topEtFactor = Math.max(
@@ -577,63 +931,70 @@ export function stepSoilPhysics(
     );
     const topEt = etMmHr * 0.36 * surfaceEvapMultiplier * topEtFactor;
 
-    const topExcess = Math.max(
-      0,
-      (top - profile.fcPct) / Math.max(1, profile.satPct - profile.fcPct),
-    );
-    const qTopToLoam =
-      kSatMmHr * 0.35 * Math.pow(topExcess, 1.8) + (top > loam ? (top - loam) * 0.08 : 0);
+    // Mualem conductivity + van Genuchten capillary head gradient (including upward capillary wicking)
+    const kTopLoam = computeMualemConductivityMmHr((top + loam) * 0.5, profile);
+    const hTopKpa = computeMatricPotentialKpa(top, profile);
+    const hLoamKpa = computeMatricPotentialKpa(loam, profile);
+    const dhTopLoam = hTopKpa - hLoamKpa; // > 0 means topsoil wetter than loam -> downward capillary pull
+    const gravTopLoam =
+      kTopLoam * 0.72 +
+      Math.max(0, top - profile.fcPct) * 0.22 * (profile.kSatCmHr / 1.6);
+    const qTopToLoam = Math.max(-0.45, gravTopLoam + Math.min(2.2, Math.max(-0.45, dhTopLoam * 0.035)));
 
     const dTopMm = (rawInfiltrationMmHr - topEt - qTopToLoam) * dtHr;
-    top = Math.max(profile.pwpPct * 0.78, Math.min(profile.satPct, top + (dTopMm / dTop) * 100));
+    top = Math.max(profile.thetaR + 1.5, Math.min(profile.thetaS, top + (dTopMm / dTop) * 100));
 
-    const loamEtFactor = Math.max(
-      0,
-      Math.min(1, (loam - profile.pwpPct) / (profile.fcPct - profile.pwpPct)),
-    );
+    // Hypoxic root stress slows transpiration uptake when subsoil/root zone approaches saturation
+    const loamAirPorosity = Math.max(0.5, profile.thetaS - loam);
+    const o2UptakeFactor = Math.min(1.0, 0.55 + loamAirPorosity / 12);
+    const loamEtFactor =
+      Math.max(0, Math.min(1, (loam - profile.pwpPct) / (profile.fcPct - profile.pwpPct))) *
+      o2UptakeFactor;
     const loamEt = etMmHr * 0.64 * loamEtFactor;
 
-    const loamExcess = Math.max(
-      0,
-      (loam - profile.fcPct) / Math.max(1, profile.satPct - profile.fcPct),
-    );
-    const qLoamToSub =
-      kSatMmHr * 0.28 * Math.pow(loamExcess, 1.8) +
-      (loam > sub + 2 ? (loam - sub - 2) * 0.04 : 0);
+    const kLoamSub = computeMualemConductivityMmHr((loam + sub) * 0.5, profile);
+    const hSubKpa = computeMatricPotentialKpa(sub, profile);
+    const dhLoamSub = hLoamKpa - hSubKpa;
+    const gravLoamSub =
+      kLoamSub * 0.62 +
+      Math.max(0, loam - profile.fcPct) * 0.2 * (profile.kSatCmHr / 1.6);
+    const qLoamToSub = Math.max(-0.35, gravLoamSub + Math.min(1.8, Math.max(-0.35, dhLoamSub * 0.028)));
 
     const dLoamMm = (qTopToLoam - loamEt - qLoamToSub) * dtHr;
-    loam = Math.max(profile.pwpPct * 0.78, Math.min(profile.satPct, loam + (dLoamMm / dLoam) * 100));
+    loam = Math.max(profile.thetaR + 1.8, Math.min(profile.thetaS, loam + (dLoamMm / dLoam) * 100));
 
+    const kSub = computeMualemConductivityMmHr(sub, profile);
     const subExcess = Math.max(
       0,
       (sub - profile.fcPct) / Math.max(1, profile.satPct - profile.fcPct),
     );
-    const qDeepDrain = kSatMmHr * 0.25 * Math.pow(subExcess, 1.8);
+    const qDeepDrain = Math.max(0, kSub * 0.55 + profile.kSatCmHr * 2.2 * Math.pow(subExcess, 1.55));
     lastDrainMmHr = qDeepDrain;
 
     const dSubMm = (qLoamToSub - qDeepDrain) * dtHr;
-    sub = Math.max(profile.pwpPct * 0.78, Math.min(profile.satPct, sub + (dSubMm / dSub) * 100));
+    sub = Math.max(profile.thetaR + 2.0, Math.min(profile.thetaS, sub + (dSubMm / dSub) * 100));
 
     const stepAppliedL = totalFlowLitersHr * dtHr;
     const stepDrainL = qDeepDrain * bedAreaSqM * dtHr;
     appliedL += stepAppliedL;
     leachedL += stepDrainL;
 
-    // 3-horizon advective salinity transport & evapoconcentration
-    const fertigationEc = stageEc.mid;
-    const topIn = (rawInfiltrationMmHr / 40) * (fertigationEc - topEc) * dtHr;
+    // 3-horizon advective salinity transport & evapoconcentration driven by Feed/Auto/Flush EC
+    const fertigationEc = activeTargetEc;
+    const ecMixRate = state.fertigationMode === 'flush' ? 24 : 32;
+    const topIn = (rawInfiltrationMmHr / ecMixRate) * (fertigationEc - topEc) * dtHr;
     const topConc = (topEt / 52) * topEc * dtHr;
-    const topOut = (qTopToLoam / 42) * Math.max(0, topEc - 0.5) * dtHr;
-    topEc = Math.max(0.55, Math.min(3.5, topEc + topIn + topConc - topOut));
+    const topOut = (Math.max(0, qTopToLoam) / 38) * Math.max(0, topEc - 0.35) * dtHr;
+    topEc = Math.max(0.35, Math.min(3.5, topEc + topIn + topConc - topOut));
 
-    const loamIn = (qTopToLoam / 48) * (topEc - loamEc) * dtHr;
+    const loamIn = (Math.max(0, qTopToLoam) / 42) * (topEc - loamEc) * dtHr;
     const loamConc = (loamEt / 65) * loamEc * dtHr;
-    const loamOut = (qLoamToSub / 48) * Math.max(0, loamEc - 0.6) * dtHr;
-    loamEc = Math.max(0.6, Math.min(3.6, loamEc + loamIn + loamConc - loamOut));
+    const loamOut = (Math.max(0, qLoamToSub) / 44) * Math.max(0, loamEc - 0.4) * dtHr;
+    loamEc = Math.max(0.4, Math.min(3.6, loamEc + loamIn + loamConc - loamOut));
 
-    const subIn = (qLoamToSub / 58) * (loamEc - subEc) * dtHr;
-    const subOut = (qDeepDrain / 26) * Math.max(0, subEc - 0.65) * dtHr;
-    subEc = Math.max(0.65, Math.min(3.9, subEc + subIn - subOut));
+    const subIn = (Math.max(0, qLoamToSub) / 52) * (loamEc - subEc) * dtHr;
+    const subOut = (qDeepDrain / 26) * Math.max(0, subEc - 0.45) * dtHr;
+    subEc = Math.max(0.45, Math.min(3.9, subEc + subIn - subOut));
 
     leachedNitrateG += stepDrainL * (subEc * 0.42);
   }
@@ -643,6 +1004,30 @@ export function stepSoilPhysics(
     appliedL > 0.05
       ? Math.max(25, Math.min(99, Math.round(((appliedL - leachedL) / appliedL) * 100)))
       : 98;
+
+  const healthState = classifySoilHealth(loam, profile, lastDrainMmHr, state.modelId);
+  const rootOxygenPct = computeRootOxygenPct(loam, profile, state.modelId, irrigationActive);
+  const oxygenPenalty = rootOxygenPct < 55 ? 0.68 : 1.0;
+  const stressFactor =
+    (healthState === 'OPTIMAL' ? 1 : healthState === 'OVER-SATURATED' ? 0.65 : 0.35) *
+    vpdStressFactor *
+    oxygenPenalty;
+  const photosynthesisUmol = computePhotosynthesisUmol(
+    state.modelId,
+    climate.parUmol,
+    climate.co2Ppm,
+    climate.tempC,
+    climate.vpdKpa,
+    growth.lai,
+    stressFactor,
+  );
+  const assimRatio = Math.max(0, photosynthesisUmol / 20);
+  const biomassGain =
+    (simHoursDelta / 24 / calendar.cycleDays) *
+    calendar.targetYieldKgSqM *
+    1.38 *
+    assimRatio *
+    (growth.growthProgress > 0.2 ? 1 : 0.25);
 
   const lastPt = prev.history[prev.history.length - 1];
   let history = prev.history;
@@ -655,6 +1040,14 @@ export function stepSoilPhysics(
         top: Number(top.toFixed(1)),
         loam: Number(loam.toFixed(1)),
         sub: Number(sub.toFixed(1)),
+        infil: Number(rawInfiltrationMmHr.toFixed(2)),
+        et: etMmHr,
+        drain: Number(lastDrainMmHr.toFixed(2)),
+        ec: Number(loamEc.toFixed(2)),
+        photo: photosynthesisUmol,
+        par: climate.parUmol,
+        dli: climate.dliMolSqM,
+        nitrateG: Number(leachedNitrateG.toFixed(2)),
       },
     ];
     climateHistory = [
@@ -671,23 +1064,40 @@ export function stepSoilPhysics(
     ];
   }
 
-  const healthState = classifySoilHealth(loam, profile, lastDrainMmHr, state.modelId);
-  const stressFactor =
-    (healthState === 'OPTIMAL' ? 1 : healthState === 'OVER-SATURATED' ? 0.65 : 0.35) *
-    vpdStressFactor *
-    parFactor;
-  const biomassGain =
-    (simHoursDelta / 24 / calendar.cycleDays) *
-    calendar.targetYieldKgSqM *
-    1.45 *
-    stressFactor *
-    (growth.growthProgress > 0.25 ? 1 : 0.2);
+  const rootPh = Number(
+    Math.max(
+      5.2,
+      Math.min(
+        7.3,
+        (prev.rootPh ?? stagePh.mid) +
+          ((stagePh.mid - (prev.rootPh ?? stagePh.mid)) * 0.14 +
+            (loamEc - stageEc.mid) * 0.025 +
+            (lastDrainMmHr > 0.6 ? -0.02 : 0)) *
+            simHoursDelta,
+      ),
+    ).toFixed(2),
+  );
+  const calciumStatus = classifyCalciumFlow(
+    loamEc,
+    stageEc.max,
+    climate.vpdKpa,
+    climate.rhPct,
+    etMmHr,
+  );
 
-  const energy = computeEnergyAndCistern(climate.solarWm2, climate, irrigationActive, appliedL);
+  const energy = computeEnergyAndCistern(
+    climate.solarWm2,
+    climate,
+    irrigationActive,
+    appliedL,
+    nextRainHarvestL,
+  );
 
   return {
     simHours: nextHours,
     daysAfterTransplant: Number(nextDat.toFixed(2)),
+    gddAccum: nextGddAccum,
+    rainHarvestLiters: nextRainHarvestL,
     cropStage: growth.stage.id,
     cropStageLabel: growth.stage.name,
     growthProgress: growth.growthProgress,
@@ -699,6 +1109,9 @@ export function stepSoilPhysics(
     ),
     climate,
     irrigationActive,
+    pulsePhase: pulseRes.pulsePhase,
+    activeTargetEc,
+    autoTriggerVwc,
     topsoilVwc: Number(top.toFixed(1)),
     loamVwc: Number(loam.toFixed(1)),
     subsoilVwc: Number(sub.toFixed(1)),
@@ -717,6 +1130,10 @@ export function stepSoilPhysics(
     solarKw: energy.solarKw,
     powerDrawKw: energy.powerDrawKw,
     cisternLevelPct: energy.cisternLevelPct,
+    rootOxygenPct,
+    rootPh,
+    photosynthesisUmol,
+    calciumStatus,
     healthState,
     history,
     climateHistory,

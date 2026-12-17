@@ -16,7 +16,7 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string }> = [
 export function Header({ activeNav, onSelectNav, onResetLab }: HeaderProps) {
   return (
     <header className="bg-light-surface-container-lowest border-b border-light-outline-variant">
-      <div className="max-w-[1520px] mx-auto px-page-margin py-3 flex items-center justify-between gap-8">
+      <div className="max-w-[1520px] mx-auto px-page-margin py-2.5 flex items-center justify-between gap-8">
         {/* Zone 1: Single-line Brand Wordmark */}
         <button
           type="button"

@@ -7,6 +7,8 @@ export interface SoilTextureSet {
   subsoilMap: THREE.CanvasTexture;
   bedrockMap: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
+  normalMap: THREE.DataTexture;
+  roughnessMap: THREE.CanvasTexture;
   rulerLabelMap: THREE.CanvasTexture;
   horizonPlaqueMaps: {
     topsoil: THREE.CanvasTexture;
@@ -202,6 +204,83 @@ function buildSoilBumpMap(anisotropy: number): THREE.CanvasTexture {
   return tex;
 }
 
+function buildSoilPbrMaps(
+  soilType: SoilTypeId,
+  anisotropy: number,
+): { normalMap: THREE.DataTexture; roughnessMap: THREE.CanvasTexture } {
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  const rand = mulberry32(6101 + soilType.charCodeAt(0) * 19);
+
+  ctx.fillStyle = soilType === 'clay-loam' ? '#bababa' : '#dcdcdc';
+  ctx.fillRect(0, 0, size, size);
+
+  const count = soilType === 'sandy-loam' ? 2400 : soilType === 'silty-loam' ? 1800 : 1200;
+  for (let i = 0; i < count; i++) {
+    const v = Math.floor(110 + rand() * 135);
+    const r = soilType === 'sandy-loam' ? 1.1 + rand() * 2.8 : 0.8 + rand() * 2.2;
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.beginPath();
+    ctx.arc(rand() * size, rand() * size, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Clay desiccation micro-cracks in roughness & normal relief
+  if (soilType === 'clay-loam') {
+    ctx.strokeStyle = '#383838';
+    ctx.lineWidth = 2;
+    for (let x = 16; x < size; x += 36) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x + (rand() - 0.5) * 16, size * 0.5);
+      ctx.lineTo(x + (rand() - 0.5) * 20, size);
+      ctx.stroke();
+    }
+  }
+
+  const img = ctx.getImageData(0, 0, size, size).data;
+  const rgba = new Uint8Array(size * size * 4);
+  const strength = soilType === 'sandy-loam' ? 2.6 : soilType === 'silty-loam' ? 2.0 : 1.7;
+  for (let y = 0; y < size; y++) {
+    const yp = (y - 1 + size) % size;
+    const yn = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xp = (x - 1 + size) % size;
+      const xn = (x + 1) % size;
+      const hL = img[(y * size + xp) * 4] / 255;
+      const hR = img[(y * size + xn) * 4] / 255;
+      const hD = img[(yp * size + x) * 4] / 255;
+      const hU = img[(yn * size + x) * 4] / 255;
+      const dx = (hL - hR) * strength;
+      const dy = (hD - hU) * strength;
+      const invLen = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+      const idx = (y * size + x) * 4;
+      rgba[idx] = Math.round((dx * invLen * 0.5 + 0.5) * 255);
+      rgba[idx + 1] = Math.round((dy * invLen * 0.5 + 0.5) * 255);
+      rgba[idx + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
+      rgba[idx + 3] = 255;
+    }
+  }
+
+  const normalMap = new THREE.DataTexture(rgba, size, size, THREE.RGBAFormat);
+  normalMap.wrapS = THREE.RepeatWrapping;
+  normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.repeat.set(4, 1.5);
+  normalMap.anisotropy = anisotropy;
+  normalMap.needsUpdate = true;
+
+  const roughnessMap = new THREE.CanvasTexture(c);
+  roughnessMap.wrapS = THREE.RepeatWrapping;
+  roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.repeat.set(4, 1.5);
+  roughnessMap.anisotropy = anisotropy;
+
+  return { normalMap, roughnessMap };
+}
+
 function buildDepthRulerTexture(anisotropy: number): THREE.CanvasTexture {
   const w = 160;
   const h = 512;
@@ -294,6 +373,7 @@ export function createSoilTexturesForType(
   const subsoilMap = buildHorizonTexture('subsoil', soilType, anisotropy);
   const bedrockMap = buildHorizonTexture('bedrock', soilType, anisotropy);
   const bumpMap = buildSoilBumpMap(anisotropy);
+  const { normalMap, roughnessMap } = buildSoilPbrMaps(soilType, anisotropy);
   const rulerLabelMap = buildDepthRulerTexture(anisotropy);
 
   const metaBySoil: Record<
@@ -334,6 +414,8 @@ export function createSoilTexturesForType(
     subsoilMap,
     bedrockMap,
     bumpMap,
+    normalMap,
+    roughnessMap,
     rulerLabelMap,
     horizonPlaqueMaps,
     disposables: [
@@ -342,6 +424,8 @@ export function createSoilTexturesForType(
       subsoilMap,
       bedrockMap,
       bumpMap,
+      normalMap,
+      roughnessMap,
       rulerLabelMap,
       horizonPlaqueMaps.topsoil,
       horizonPlaqueMaps.loam,

@@ -17,15 +17,18 @@ import { CULTIVATION_PLANS, formatSolarClock } from './simulation/cropCultivatio
 import {
   createInitialPhysics,
   rebasePhysicsForSoil,
+  refillCistern,
   setCropDay,
   stepSoilPhysics,
   syncInstantFluxes,
 } from './simulation/soilPhysics';
 import {
   ClimateMode,
+  ClimateProfileId,
   ComparisonBaseline,
   DripMode,
   FarmModelId,
+  FertigationMode,
   NavSection,
   PhysicsSnapshot,
   PlantTelemetry,
@@ -35,6 +38,7 @@ import {
   SimulationState,
   SoilTypeId,
   ViewMode,
+  WeatherId,
 } from './types/classroom';
 
 const STORAGE_KEY = 'krushi-gurukul-polyhouse-v4';
@@ -52,8 +56,14 @@ const DEFAULT_SIM_STATE: SimulationState = {
   depth: 30,
   soilType: 'silty-loam',
   dripMode: 'on',
+  pulseIrrigation: false,
+  autoMadPct: 50,
+  fertigationMode: 'auto',
+  targetEc: 1.8,
   climateMode: 'diurnal',
   seasonId: 'summer',
+  weatherId: 'clear',
+  climateProfileId: 'balanced',
   solarHourOffset: 9.5,
   autoClimate: true,
   ventOverride: false,
@@ -61,6 +71,8 @@ const DEFAULT_SIM_STATE: SimulationState = {
   fanOverride: false,
   foggerOverride: false,
   growLightOverride: false,
+  hafOverride: false,
+  co2Override: false,
   isPlaying: true,
   simSpeed: 1,
   showSensors: true,
@@ -86,8 +98,11 @@ function sanitizeSimState(raw?: Partial<SimulationState>): SimulationState {
   const validModels: FarmModelId[] = ['polyhouse-drip', 'hydroponic-nft', 'open-furrow'];
   const validSpeeds: Array<1 | 5 | 20> = [1, 5, 20];
   const validDripModes: DripMode[] = ['on', 'auto', 'off'];
+  const validFertModes: FertigationMode[] = ['auto', 'feed', 'flush'];
   const validClimates: ClimateMode[] = ['diurnal', 'night', 'midday'];
   const validSeasons: SeasonId[] = ['spring', 'summer', 'winter'];
+  const validWeathers: WeatherId[] = ['clear', 'cloudy', 'rain', 'hot-wind'];
+  const validProfiles: ClimateProfileId[] = ['balanced', 'propagation', 'cool-dry'];
 
   return {
     mode: raw?.mode && validModes.includes(raw.mode) ? raw.mode : DEFAULT_SIM_STATE.mode,
@@ -107,6 +122,22 @@ function sanitizeSimState(raw?: Partial<SimulationState>): SimulationState {
       raw?.dripMode && validDripModes.includes(raw.dripMode)
         ? raw.dripMode
         : DEFAULT_SIM_STATE.dripMode,
+    pulseIrrigation:
+      typeof raw?.pulseIrrigation === 'boolean'
+        ? raw.pulseIrrigation
+        : DEFAULT_SIM_STATE.pulseIrrigation,
+    autoMadPct:
+      typeof raw?.autoMadPct === 'number' && raw.autoMadPct >= 30 && raw.autoMadPct <= 85
+        ? raw.autoMadPct
+        : DEFAULT_SIM_STATE.autoMadPct,
+    fertigationMode:
+      raw?.fertigationMode && validFertModes.includes(raw.fertigationMode)
+        ? raw.fertigationMode
+        : DEFAULT_SIM_STATE.fertigationMode,
+    targetEc:
+      typeof raw?.targetEc === 'number' && raw.targetEc >= 0.8 && raw.targetEc <= 3.2
+        ? raw.targetEc
+        : DEFAULT_SIM_STATE.targetEc,
     climateMode:
       raw?.climateMode && validClimates.includes(raw.climateMode)
         ? raw.climateMode
@@ -115,6 +146,14 @@ function sanitizeSimState(raw?: Partial<SimulationState>): SimulationState {
       raw?.seasonId && validSeasons.includes(raw.seasonId)
         ? raw.seasonId
         : DEFAULT_SIM_STATE.seasonId,
+    weatherId:
+      raw?.weatherId && validWeathers.includes(raw.weatherId)
+        ? raw.weatherId
+        : DEFAULT_SIM_STATE.weatherId,
+    climateProfileId:
+      raw?.climateProfileId && validProfiles.includes(raw.climateProfileId)
+        ? raw.climateProfileId
+        : DEFAULT_SIM_STATE.climateProfileId,
     solarHourOffset:
       typeof raw?.solarHourOffset === 'number' &&
       raw.solarHourOffset >= 0 &&
@@ -137,6 +176,10 @@ function sanitizeSimState(raw?: Partial<SimulationState>): SimulationState {
       typeof raw?.growLightOverride === 'boolean'
         ? raw.growLightOverride
         : DEFAULT_SIM_STATE.growLightOverride,
+    hafOverride:
+      typeof raw?.hafOverride === 'boolean' ? raw.hafOverride : DEFAULT_SIM_STATE.hafOverride,
+    co2Override:
+      typeof raw?.co2Override === 'boolean' ? raw.co2Override : DEFAULT_SIM_STATE.co2Override,
     isPlaying:
       typeof raw?.isPlaying === 'boolean' ? raw.isPlaying : DEFAULT_SIM_STATE.isPlaying,
     simSpeed:
@@ -195,6 +238,7 @@ export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('labs');
   const [companionTab, setCompanionTab] = useState<CompanionTab>('controls');
   const [isExpandedView, setIsExpandedView] = useState(false);
+  const [showExpandedDrawer, setShowExpandedDrawer] = useState(true);
   const [messages, setMessages] = useState<QAMessage[]>(initial.messages);
   const [simState, setSimState] = useState<SimulationState>(initial.simState);
   const [physics, setPhysics] = useState<PhysicsSnapshot>(() =>
@@ -276,6 +320,45 @@ export default function App() {
     );
   }, []);
 
+  const handleTogglePulseIrrigation = useCallback(() => {
+    const nextState = {
+      ...simStateRef.current,
+      pulseIrrigation: !simStateRef.current.pulseIrrigation,
+    };
+    setSimState(nextState);
+    setPhysics((prev) =>
+      syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
+    );
+  }, []);
+
+  const handleAutoMadChange = useCallback((autoMadPct: number) => {
+    const nextState = { ...simStateRef.current, autoMadPct };
+    setSimState(nextState);
+    setPhysics((prev) =>
+      syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
+    );
+  }, []);
+
+  const handleFertigationModeChange = useCallback((fertigationMode: FertigationMode) => {
+    const nextState = { ...simStateRef.current, fertigationMode };
+    setSimState(nextState);
+    setPhysics((prev) =>
+      syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
+    );
+  }, []);
+
+  const handleTargetEcChange = useCallback((targetEc: number) => {
+    const nextState = { ...simStateRef.current, targetEc, fertigationMode: 'feed' as FertigationMode };
+    setSimState(nextState);
+    setPhysics((prev) =>
+      syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
+    );
+  }, []);
+
+  const handleRefillCistern = useCallback(() => {
+    setPhysics((prev) => refillCistern(prev));
+  }, []);
+
   const handleClimateModeChange = useCallback((nextClimate: ClimateMode) => {
     const nextState = { ...simStateRef.current, climateMode: nextClimate };
     setSimState(nextState);
@@ -286,6 +369,22 @@ export default function App() {
 
   const handleSeasonChange = useCallback((seasonId: SeasonId) => {
     const nextState = { ...simStateRef.current, seasonId };
+    setSimState(nextState);
+    setPhysics((prev) =>
+      syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
+    );
+  }, []);
+
+  const handleWeatherChange = useCallback((weatherId: WeatherId) => {
+    const nextState = { ...simStateRef.current, weatherId };
+    setSimState(nextState);
+    setPhysics((prev) =>
+      syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
+    );
+  }, []);
+
+  const handleClimateProfileChange = useCallback((climateProfileId: ClimateProfileId) => {
+    const nextState = { ...simStateRef.current, climateProfileId, autoClimate: true };
     setSimState(nextState);
     setPhysics((prev) =>
       syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
@@ -324,7 +423,9 @@ export default function App() {
         | 'shadeOverride'
         | 'fanOverride'
         | 'foggerOverride'
-        | 'growLightOverride',
+        | 'growLightOverride'
+        | 'hafOverride'
+        | 'co2Override',
     ) => {
       const curClimate = physicsRef.current.climate;
       const curSim = simStateRef.current;
@@ -335,6 +436,8 @@ export default function App() {
             fanOverride: curClimate.fansActive,
             foggerOverride: curClimate.foggerActive,
             growLightOverride: curClimate.growLightActive,
+            hafOverride: curClimate.hafActive,
+            co2Override: curClimate.co2DosingActive,
           }
         : {
             ventOverride: curSim.ventOverride,
@@ -342,6 +445,8 @@ export default function App() {
             fanOverride: curSim.fanOverride,
             foggerOverride: curSim.foggerOverride,
             growLightOverride: curSim.growLightOverride,
+            hafOverride: curSim.hafOverride,
+            co2Override: curSim.co2Override,
           };
 
       const nextState: SimulationState = {
@@ -363,6 +468,8 @@ export default function App() {
   const handleToggleFan = useCallback(() => toggleManualActuator('fanOverride'), [toggleManualActuator]);
   const handleToggleFogger = useCallback(() => toggleManualActuator('foggerOverride'), [toggleManualActuator]);
   const handleToggleGrowLight = useCallback(() => toggleManualActuator('growLightOverride'), [toggleManualActuator]);
+  const handleToggleHaf = useCallback(() => toggleManualActuator('hafOverride'), [toggleManualActuator]);
+  const handleToggleCo2 = useCallback(() => toggleManualActuator('co2Override'), [toggleManualActuator]);
 
   const handleAdvanceDays = useCallback((days: number) => {
     setPhysics((prev) =>
@@ -425,12 +532,16 @@ export default function App() {
       soilType: preset.defaultSoilType,
       mode: preset.defaultMode,
       dripMode: 'on',
+      pulseIrrigation: false,
+      fertigationMode: 'auto',
       autoClimate: true,
       ventOverride: false,
       shadeOverride: false,
       fanOverride: false,
       foggerOverride: false,
       growLightOverride: false,
+      hafOverride: false,
+      co2Override: false,
       isPlaying: true,
     };
     setSimState(nextState);
@@ -448,7 +559,13 @@ export default function App() {
       soilType: activePreset.defaultSoilType,
       mode: activePreset.defaultMode,
       dripMode: 'on',
+      pulseIrrigation: false,
+      autoMadPct: 50,
+      fertigationMode: 'auto',
+      targetEc: 1.8,
       climateMode: 'diurnal',
+      weatherId: 'clear',
+      climateProfileId: 'balanced',
       solarHourOffset: 9.5,
       autoClimate: true,
       ventOverride: false,
@@ -456,6 +573,8 @@ export default function App() {
       fanOverride: false,
       foggerOverride: false,
       growLightOverride: false,
+      hafOverride: false,
+      co2Override: false,
       isPlaying: true,
       showSensors: true,
       showRoots: true,
@@ -473,13 +592,31 @@ export default function App() {
   };
 
   const handleApplyScenario = useCallback(
-    (scenario: 'heatwave' | 'leaching' | 'winter-night') => {
+    (scenario: 'heatwave' | 'storm' | 'leaching' | 'winter-night') => {
       const cur = simStateRef.current;
       if (scenario === 'heatwave') {
         const nextState: SimulationState = {
           ...cur,
           seasonId: 'summer',
+          weatherId: 'hot-wind',
           climateMode: 'midday',
+          autoClimate: true,
+          dripMode: 'auto',
+          mode: 'polyhouse',
+          isPlaying: true,
+        };
+        setSimState(nextState);
+        setPhysics((prev) =>
+          syncInstantFluxes(prev, nextState, activePresetRef.current.emittersPerSqM),
+        );
+      } else if (scenario === 'storm') {
+        const curSimHours = physicsRef.current.simHours;
+        const offset = (((14.5 - curSimHours) % 24) + 24) % 24;
+        const nextState: SimulationState = {
+          ...cur,
+          weatherId: 'rain',
+          climateMode: 'diurnal',
+          solarHourOffset: Number(offset.toFixed(2)),
           autoClimate: true,
           dripMode: 'auto',
           mode: 'polyhouse',
@@ -495,6 +632,7 @@ export default function App() {
           ...cur,
           soilType: cur.modelId === 'hydroponic-nft' ? cur.soilType : nextSoil,
           dripMode: 'on',
+          pulseIrrigation: false,
           flow: 4.6,
           mode: 'moisture',
           isPlaying: true,
@@ -511,6 +649,7 @@ export default function App() {
         const nextState: SimulationState = {
           ...cur,
           seasonId: 'winter',
+          weatherId: 'clear',
           climateMode: 'night',
           autoClimate: true,
           dripMode: 'auto',
@@ -568,7 +707,7 @@ export default function App() {
               ? 'Clay'
               : 'Silty';
       return {
-        label: `${soilLabel} · ${curSim.dripMode.toUpperCase()}`,
+        label: `${soilLabel} · ${curSim.dripMode.toUpperCase()}${curSim.pulseIrrigation ? ' Pulse' : ''}`,
         soilName: soilLabel,
         dripMode: curSim.dripMode,
         efficiencyPct: curPhys.efficiencyPct,
@@ -576,9 +715,76 @@ export default function App() {
         leachedNitrateG: curPhys.leachedNitrateG,
         biomassKgSqM: curPhys.biomassKgSqM,
         loamVwc: curPhys.loamVwc,
+        historySnapshot: [...curPhys.history],
       };
     });
   }, []);
+
+  const renderCompanionBody = () => (
+    <>
+      <div
+        role="tablist"
+        aria-label="Lab companion panels"
+        className="grid grid-cols-3 gap-1 p-1 rounded-md bg-light-surface-container-low shrink-0"
+      >
+        {COMPANION_TABS.map((tab) => {
+          const active = companionTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setCompanionTab(tab.id)}
+              className={`py-1.5 rounded-sm font-label text-label-md transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                active
+                  ? 'bg-light-primary text-light-on-primary'
+                  : 'text-light-on-surface-variant hover:text-light-on-surface'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {companionTab === 'guide' ? (
+        <ClassroomQACard
+          embedded
+          messages={messages}
+          onSendQuestion={handleSendQuestion}
+          onClearMessages={handleClearMessages}
+        />
+      ) : (
+        <LabControlsCard
+          unitCode={activePreset.unitCode}
+          simState={simState}
+          physics={physics}
+          section={companionTab}
+          baseline={baseline}
+          onToggleBaseline={handleToggleBaseline}
+          onDripModeChange={handleDripModeChange}
+          onTogglePulseIrrigation={handleTogglePulseIrrigation}
+          onAutoMadChange={handleAutoMadChange}
+          onFertigationModeChange={handleFertigationModeChange}
+          onTargetEcChange={handleTargetEcChange}
+          onRefillCistern={handleRefillCistern}
+          onSeasonChange={handleSeasonChange}
+          onSoilChange={handleSoilChange}
+          onFlowChange={handleFlowChange}
+          onDepthChange={(depth) => setSimState((prev) => ({ ...prev, depth }))}
+          onToggleSensors={(showSensors) =>
+            setSimState((prev) => ({ ...prev, showSensors }))
+          }
+          onToggleRoots={(showRoots) =>
+            setSimState((prev) => ({ ...prev, showRoots }))
+          }
+          onApplyScenario={handleApplyScenario}
+          onResetLab={handleResetLab}
+        />
+      )}
+    </>
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-light-surface text-light-on-surface">
@@ -588,12 +794,12 @@ export default function App() {
         onResetLab={handleResetLab}
       />
 
-      <main className="flex-1 max-w-[1520px] w-full mx-auto px-page-margin py-5 flex flex-col gap-5">
+      <main className="flex-1 max-w-[1520px] w-full mx-auto px-page-margin py-3.5 flex flex-col gap-3.5">
         {/* Keep 3D Lab mounted across tab switches so WebGL context and camera state persist */}
-        <div className={activeNav === 'labs' ? 'flex flex-col gap-5' : 'hidden'}>
+        <div className={activeNav === 'labs' ? 'flex flex-col gap-3.5' : 'hidden'}>
           {/* Calm Workspace Header + Farm Setup Switcher */}
-          <section className="flex flex-wrap items-end justify-between gap-4 pb-3 border-b border-light-outline-variant">
-            <div className="flex flex-col gap-1">
+          <section className="flex flex-wrap items-end justify-between gap-3 pb-2.5 border-b border-light-outline-variant">
+            <div className="flex flex-col gap-0.5">
               <div className="flex flex-wrap items-center gap-2 font-body text-body-md text-light-on-surface-variant tabular-nums">
                 <span>{activePreset.cropType.split('(')[0].trim()}</span>
                 <span aria-hidden="true">·</span>
@@ -603,7 +809,7 @@ export default function App() {
                 <span aria-hidden="true">·</span>
                 <span className="text-light-primary">{physics.cropStageLabel}</span>
               </div>
-              <h1 className="font-headline text-headline-lg-mobile lg:text-headline-lg text-light-on-surface text-balance">
+              <h1 className="font-headline text-headline-md lg:text-[26px] lg:leading-tight text-light-on-surface text-balance">
                 {activePreset.title}
               </h1>
             </div>
@@ -621,7 +827,7 @@ export default function App() {
                     type="button"
                     aria-pressed={active}
                     onClick={() => handleSelectModel(tab.id)}
-                    className={`px-3 py-1.5 rounded-sm font-label text-label-md transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-3 py-1 rounded-sm font-label text-label-md transition-colors duration-150 ease-out whitespace-nowrap shrink-0 cursor-pointer ${
                       active
                         ? 'bg-light-primary text-light-on-primary'
                         : 'text-light-on-surface-variant hover:text-light-on-surface'
@@ -634,151 +840,92 @@ export default function App() {
             </div>
           </section>
 
-          {/* Balanced Two-Zone Lab: Interactive 3D Viewport + Tabbed Companion Deck */}
-          <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            <ClassroomViewport
-              simState={simState}
-              physics={physics}
-              isVisible={activeNav === 'labs'}
-              isExpanded={isExpandedView}
-              onToggleExpand={() => setIsExpandedView((v) => !v)}
-              onModeChange={handleModeChange}
-              onTogglePlay={handleTogglePlay}
-              onSpeedChange={handleSpeedChange}
-              onClimateModeChange={handleClimateModeChange}
-              onScrubSolarHour={handleScrubSolarHour}
-              onAdvanceDays={handleAdvanceDays}
-              onScrubCropDay={handleScrubCropDay}
-              onToggleAutoClimate={handleToggleAutoClimate}
-              onToggleVent={handleToggleVent}
-              onToggleShade={handleToggleShade}
-              onToggleFan={handleToggleFan}
-              onToggleFogger={handleToggleFogger}
-              onToggleGrowLight={handleToggleGrowLight}
-              onOpenPlan={() => setActiveNav('plan')}
-              onSensorChange={setSelectedSensor}
-              onPlantChange={setSelectedPlant}
-            />
-
+          {/* Balanced Two-Zone Lab: Interactive 3D Viewport + Sticky/Slide-over Companion Deck */}
+          <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
             {isExpandedView ? (
-              <div className="lg:col-span-12 grid grid-cols-1 md:grid-cols-3 gap-5 items-start">
-                <article className="p-4 rounded bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-3">
-                  <h2 className="font-title text-title-md text-light-on-surface pb-2 border-b border-light-outline-variant">
-                    Controls
-                  </h2>
-                  <LabControlsCard
-                    unitCode={activePreset.unitCode}
-                    simState={simState}
-                    physics={physics}
-                    section="controls"
-                    onDripModeChange={handleDripModeChange}
-                    onSeasonChange={handleSeasonChange}
-                    onSoilChange={handleSoilChange}
-                    onFlowChange={handleFlowChange}
-                    onDepthChange={(depth) => setSimState((prev) => ({ ...prev, depth }))}
-                    onToggleSensors={(showSensors) =>
-                      setSimState((prev) => ({ ...prev, showSensors }))
-                    }
-                    onToggleRoots={(showRoots) =>
-                      setSimState((prev) => ({ ...prev, showRoots }))
-                    }
-                    onApplyScenario={handleApplyScenario}
-                    onResetLab={handleResetLab}
-                  />
-                </article>
-
-                <article className="p-4 rounded bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-3">
-                  <h2 className="font-title text-title-md text-light-on-surface pb-2 border-b border-light-outline-variant">
-                    Live Charts
-                  </h2>
-                  <LabControlsCard
-                    unitCode={activePreset.unitCode}
-                    simState={simState}
-                    physics={physics}
-                    section="charts"
-                    baseline={baseline}
-                    onToggleBaseline={handleToggleBaseline}
-                    onDripModeChange={handleDripModeChange}
-                    onSeasonChange={handleSeasonChange}
-                    onSoilChange={handleSoilChange}
-                    onFlowChange={handleFlowChange}
-                    onDepthChange={(depth) => setSimState((prev) => ({ ...prev, depth }))}
-                    onToggleSensors={(showSensors) =>
-                      setSimState((prev) => ({ ...prev, showSensors }))
-                    }
-                    onToggleRoots={(showRoots) =>
-                      setSimState((prev) => ({ ...prev, showRoots }))
-                    }
-                    onApplyScenario={handleApplyScenario}
-                    onResetLab={handleResetLab}
-                  />
-                </article>
-
-                <ClassroomQACard
-                  messages={messages}
-                  onSendQuestion={handleSendQuestion}
-                  onClearMessages={handleClearMessages}
+              <div className="relative lg:col-span-12 flex flex-col gap-3">
+                <ClassroomViewport
+                  simState={simState}
+                  physics={physics}
+                  isVisible={activeNav === 'labs'}
+                  isExpanded={isExpandedView}
+                  onToggleExpand={() => setIsExpandedView((v) => !v)}
+                  showExpandedDrawer={showExpandedDrawer}
+                  onToggleExpandedDrawer={() => setShowExpandedDrawer((v) => !v)}
+                  onModeChange={handleModeChange}
+                  onTogglePlay={handleTogglePlay}
+                  onSpeedChange={handleSpeedChange}
+                  onClimateModeChange={handleClimateModeChange}
+                  onWeatherChange={handleWeatherChange}
+                  onClimateProfileChange={handleClimateProfileChange}
+                  onScrubSolarHour={handleScrubSolarHour}
+                  onAdvanceDays={handleAdvanceDays}
+                  onScrubCropDay={handleScrubCropDay}
+                  onToggleAutoClimate={handleToggleAutoClimate}
+                  onToggleVent={handleToggleVent}
+                  onToggleShade={handleToggleShade}
+                  onToggleFan={handleToggleFan}
+                  onToggleFogger={handleToggleFogger}
+                  onToggleGrowLight={handleToggleGrowLight}
+                  onToggleHaf={handleToggleHaf}
+                  onToggleCo2={handleToggleCo2}
+                  onOpenPlan={() => setActiveNav('plan')}
+                  onSensorChange={setSelectedSensor}
+                  onPlantChange={setSelectedPlant}
                 />
+
+                {showExpandedDrawer && (
+                  <aside
+                    aria-label="Live control drawer"
+                    className="lg:absolute lg:top-16 lg:right-5 lg:bottom-16 lg:w-[336px] lg:z-20 p-4 rounded bg-light-surface-container-lowest/95 lg:backdrop-blur-sm border border-light-outline-variant shadow-xl flex flex-col gap-3 lg:overflow-y-auto agri-scroll"
+                  >
+                    {renderCompanionBody()}
+                    <button
+                      type="button"
+                      onClick={() => setShowExpandedDrawer(false)}
+                      className="self-end font-label text-label-sm text-light-on-surface-variant hover:text-light-primary cursor-pointer whitespace-nowrap shrink-0 pt-1"
+                    >
+                      Hide panel
+                    </button>
+                  </aside>
+                )}
               </div>
             ) : (
-              <aside className="lg:col-span-4 xl:col-span-3 p-4 rounded bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-4">
-                <div
-                  role="tablist"
-                  aria-label="Lab companion panels"
-                  className="grid grid-cols-3 gap-1 p-1 rounded-md bg-light-surface-container-low"
-                >
-                  {COMPANION_TABS.map((tab) => {
-                    const active = companionTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setCompanionTab(tab.id)}
-                        className={`py-1.5 rounded-sm font-label text-label-md transition-colors duration-150 ease-out whitespace-nowrap cursor-pointer ${
-                          active
-                            ? 'bg-light-primary text-light-on-primary'
-                            : 'text-light-on-surface-variant hover:text-light-on-surface'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    );
-                  })}
-                </div>
+              <>
+                <ClassroomViewport
+                  simState={simState}
+                  physics={physics}
+                  isVisible={activeNav === 'labs'}
+                  isExpanded={isExpandedView}
+                  onToggleExpand={() => setIsExpandedView((v) => !v)}
+                  showExpandedDrawer={showExpandedDrawer}
+                  onToggleExpandedDrawer={() => setShowExpandedDrawer((v) => !v)}
+                  onModeChange={handleModeChange}
+                  onTogglePlay={handleTogglePlay}
+                  onSpeedChange={handleSpeedChange}
+                  onClimateModeChange={handleClimateModeChange}
+                  onWeatherChange={handleWeatherChange}
+                  onClimateProfileChange={handleClimateProfileChange}
+                  onScrubSolarHour={handleScrubSolarHour}
+                  onAdvanceDays={handleAdvanceDays}
+                  onScrubCropDay={handleScrubCropDay}
+                  onToggleAutoClimate={handleToggleAutoClimate}
+                  onToggleVent={handleToggleVent}
+                  onToggleShade={handleToggleShade}
+                  onToggleFan={handleToggleFan}
+                  onToggleFogger={handleToggleFogger}
+                  onToggleGrowLight={handleToggleGrowLight}
+                  onToggleHaf={handleToggleHaf}
+                  onToggleCo2={handleToggleCo2}
+                  onOpenPlan={() => setActiveNav('plan')}
+                  onSensorChange={setSelectedSensor}
+                  onPlantChange={setSelectedPlant}
+                />
 
-                {companionTab === 'guide' ? (
-                  <ClassroomQACard
-                    embedded
-                    messages={messages}
-                    onSendQuestion={handleSendQuestion}
-                    onClearMessages={handleClearMessages}
-                  />
-                ) : (
-                  <LabControlsCard
-                    unitCode={activePreset.unitCode}
-                    simState={simState}
-                    physics={physics}
-                    section={companionTab}
-                    baseline={baseline}
-                    onToggleBaseline={handleToggleBaseline}
-                    onDripModeChange={handleDripModeChange}
-                    onSeasonChange={handleSeasonChange}
-                    onSoilChange={handleSoilChange}
-                    onFlowChange={handleFlowChange}
-                    onDepthChange={(depth) => setSimState((prev) => ({ ...prev, depth }))}
-                    onToggleSensors={(showSensors) =>
-                      setSimState((prev) => ({ ...prev, showSensors }))
-                    }
-                    onToggleRoots={(showRoots) =>
-                      setSimState((prev) => ({ ...prev, showRoots }))
-                    }
-                    onApplyScenario={handleApplyScenario}
-                    onResetLab={handleResetLab}
-                  />
-                )}
-              </aside>
+                <aside className="lg:col-span-4 xl:col-span-3 lg:sticky lg:top-3 lg:max-h-[calc(100vh-124px)] lg:overflow-y-auto agri-scroll p-4 rounded bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-3.5">
+                  {renderCompanionBody()}
+                </aside>
+              </>
             )}
           </section>
         </div>
