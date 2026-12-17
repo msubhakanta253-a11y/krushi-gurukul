@@ -1,0 +1,6 @@
+{
+  "name": "Krushi Gurukul — 3D Classroom Session",
+  "description": "Interactive 3D Night Agronomy classroom for polyhouse drip irrigation, soil horizon cutaway, and root-zone moisture simulation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,231 @@
+@import "tailwindcss";
+
+@theme {
+  /* Night Agronomy Palette */
+  --color-accent: #E05A47;
+  --color-light-primary: #5EEAD4;
+  --color-light-on-primary: #0A1F1B;
+  --color-light-primary-container: #2DD4BF;
+  --color-light-on-primary-container: #0A1F1B;
+  --color-light-secondary: #FB923C;
+  --color-light-on-secondary: #1C1008;
+  --color-light-surface: #111613;
+  --color-light-background: #111613;
+  --color-light-on-surface: #ECFDF5;
+  --color-light-on-background: #ECFDF5;
+  --color-light-surface-container-lowest: #18201B;
+  --color-light-surface-container-low: #1F2923;
+  --color-light-surface-container: #26322B;
+  --color-light-surface-container-high: #2E3D34;
+  --color-light-surface-variant: #23382D;
+  --color-light-on-surface-variant: #A7C4B5;
+  --color-light-outline: #6E8A7B;
+  --color-light-outline-variant: #33443A;
+
+  /* Spacing Tokens */
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+  --spacing-section: 32px;
+  --spacing-page-margin: 24px;
+
+  /* Font Families */
+  --font-display: "Bricolage Grotesque", sans-serif;
+  --font-headline: "Bricolage Grotesque", sans-serif;
+  --font-title: "Commissioner", sans-serif;
+  --font-body: "Commissioner", sans-serif;
+  --font-label: "Commissioner", sans-serif;
+  --font-mono: "Source Code Pro", monospace;
+}
+
+@layer utilities {
+  .text-display-lg {
+    font-size: 44px;
+    line-height: 48px;
+    letter-spacing: -0.75px;
+    font-weight: 700;
+  }
+  .text-headline-lg {
+    font-size: 32px;
+    line-height: 38px;
+    letter-spacing: -0.5px;
+    font-weight: 700;
+  }
+  .text-headline-lg-mobile {
+    font-size: 24px;
+    line-height: 30px;
+    letter-spacing: -0.25px;
+    font-weight: 700;
+  }
+  .text-headline-md {
+    font-size: 24px;
+    line-height: 30px;
+    letter-spacing: -0.25px;
+    font-weight: 600;
+  }
+  .text-title-lg {
+    font-size: 20px;
+    line-height: 26px;
+    letter-spacing: -0.15px;
+    font-weight: 600;
+  }
+  .text-title-md {
+    font-size: 16px;
+    line-height: 22px;
+    letter-spacing: 0px;
+    font-weight: 600;
+  }
+  .text-body-lg {
+    font-size: 16px;
+    line-height: 24px;
+    letter-spacing: 0px;
+    font-weight: 400;
+  }
+  .text-body-md {
+    font-size: 14px;
+    line-height: 20px;
+    letter-spacing: 0px;
+    font-weight: 400;
+  }
+  .text-label-lg {
+    font-size: 14px;
+    line-height: 20px;
+    letter-spacing: 0.1px;
+    font-weight: 600;
+  }
+  .text-label-md {
+    font-size: 12px;
+    line-height: 16px;
+    letter-spacing: 0.25px;
+    font-weight: 600;
+  }
+  .text-label-sm {
+    font-size: 11px;
+    line-height: 14px;
+    letter-spacing: 0.3px;
+    font-weight: 600;
+  }
+  .text-mono-md {
+    font-size: 13px;
+    line-height: 18px;
+    letter-spacing: 0px;
+    font-weight: 500;
+  }
+  .text-mono-sm {
+    font-size: 11px;
+    line-height: 16px;
+    letter-spacing: 0.2px;
+    font-weight: 500;
+  }
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+  font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+}
+
+#agri-3d-mount canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  touch-action: none;
+  cursor: grab;
+}
+
+#agri-3d-mount canvas:active {
+  cursor: grabbing;
+}
+
+/* Custom thin dark scrollbar for Q&A feed */
+.agri-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.agri-scroll::-webkit-scrollbar-track {
+  background: #18201B;
+}
+.agri-scroll::-webkit-scrollbar-thumb {
+  background: #33443A;
+  border-radius: 3px;
+}
+.agri-scroll::-webkit-scrollbar-thumb:hover {
+  background: #6E8A7B;
+}
+
+/* Precision Night Agronomy range sliders */
+input[type='range'].agri-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 3px;
+  background: #26322B;
+  border: 1px solid #33443A;
+  outline: none;
+}
+
+input[type='range'].agri-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: #5EEAD4;
+  border: 1.5px solid #0A1F1B;
+  cursor: pointer;
+  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease-out;
+}
+
+input[type='range'].agri-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+  background: #99F6E4;
+}
+
+input[type='range'].agri-slider:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid #5EEAD4;
+  outline-offset: 2px;
+}
+
+input[type='range'].agri-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  background: #5EEAD4;
+  border: 1.5px solid #0A1F1B;
+  cursor: pointer;
+}
+
+input[type='range'].agri-slider-amber::-webkit-slider-thumb {
+  background: #FB923C;
+  border-color: #1C1008;
+}
+
+input[type='range'].agri-slider-amber::-webkit-slider-thumb:hover {
+  background: #FDBA74;
+}
+
+input[type='range'].agri-slider-amber:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid #FB923C;
+  outline-offset: 2px;
+}
+
+input[type='range'].agri-slider-amber::-moz-range-thumb {
+  background: #FB923C;
+  border-color: #1C1008;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
